@@ -123,12 +123,29 @@ export async function listVisits(
     }
   }
 
-  return withBookers(visits);
+  return withPeople(visits);
 }
 
-/** Adds `booked_by` to visits that have moved to someone else since they were booked. */
-async function withBookers<T extends { booked_by_id: number | null }>(visits: T[]) {
-  const ids = [...new Set(visits.map((v) => v.booked_by_id).filter((x): x is number => !!x))];
+/**
+ * Adds `booked_by` (visits that have moved to someone else since they were booked) and `completed_by`
+ * (who wrote the result) to the visits.
+ */
+async function withPeople<
+  T extends {
+    id: number;
+    lead_id: number;
+    booking_code: string;
+    status: string;
+    completed_at: Date | null;
+    booked_by_id: number | null;
+  },
+>(visits: T[]) {
+  const completer = await completersOf(visits.filter((v) => v.status === 'COMPLETED'));
+  const ids = [
+    ...new Set(
+      [...visits.map((v) => v.booked_by_id), ...completer.values()].filter((x): x is number => !!x),
+    ),
+  ];
   const people = ids.length
     ? await p.employee.findMany({
         where: { id: { in: ids } },
@@ -139,7 +156,43 @@ async function withBookers<T extends { booked_by_id: number | null }>(visits: T[
   return visits.map((v) => ({
     ...v,
     booked_by: v.booked_by_id ? byId.get(v.booked_by_id) || null : null,
+    completed_by: byId.get(completer.get(v.id) ?? 0) || null,
   }));
+}
+
+/**
+ * Who recorded the result of each finished visit: the author of its "visit completed" entry in the lead's history.
+ * The entry names the visit, except a channel partner's, which is matched by the moment it was written.
+ */
+async function completersOf(
+  visits: { id: number; lead_id: number; booking_code: string; completed_at: Date | null }[],
+) {
+  const out = new Map<number, number>();
+  if (visits.length === 0) return out;
+  const entries = await p.leadActivity.findMany({
+    where: {
+      lead_id: { in: [...new Set(visits.map((v) => v.lead_id))] },
+      activity_type: 'SITE_VISIT_COMPLETED',
+    },
+    select: { lead_id: true, actor_id: true, notes: true, created_at: true },
+    orderBy: [{ created_at: 'asc' }, { id: 'asc' }],
+  });
+  const byLead = new Map<number, typeof entries>();
+  for (const e of entries) byLead.set(e.lead_id, [...(byLead.get(e.lead_id) || []), e]);
+  for (const v of visits) {
+    const mine = byLead.get(v.lead_id) || [];
+    const names = new RegExp(`${v.booking_code}(?!\\d)`);
+    const entry =
+      mine.find((e) => names.test(e.notes || '')) ||
+      mine.find(
+        (e) =>
+          !!v.completed_at &&
+          (e.notes || '').startsWith('Visit run by the channel partner') &&
+          Math.abs(e.created_at.getTime() - v.completed_at.getTime()) < 60_000,
+      );
+    if (entry) out.set(v.id, entry.actor_id);
+  }
+  return out;
 }
 
 /** bookVisit: create the booking (REQUESTED) + property links, auto-route to PENDING_ACCEPTANCE. */

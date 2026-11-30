@@ -29,7 +29,7 @@ export const ChangePasswordSchema = z.object({
 
 export type ChangePasswordInput = z.infer<typeof ChangePasswordSchema>;
 
-// Late Proposal Schema (< 09:30 AM IST)
+// Late Proposal Schema (< 10:00 AM IST)
 export const LateProposalSchema = z.object({
   date: z.string().min(1, 'Date is required'), // YYYY-MM-DD
   expected_time: z.string().min(1, 'Expected arrival time is required'), // HH:mm
@@ -44,9 +44,9 @@ export const LeaveProposalSchema = z.object({
   end_date: z.string().nullable().optional(),
   leave_type: z.enum(['FULL_DAY', 'FIRST_HALF', 'SECOND_HALF']).optional(),
   reason: z.string().min(5, 'Reason must be at least 5 characters'),
-  // Sick leave may start today (before 11:00 IST); other leave needs a day's notice.
+  // Sick leave may start today (before 11:30 IST); other leave needs a day's notice.
   sick: z.boolean().optional(),
-  // CASUAL (default), SICK or EMERGENCY. Sick may start today before 11:00; emergency any time today.
+  // CASUAL (default), SICK or EMERGENCY. Sick may start today before 11:30; emergency any time today.
   leave_kind: z.enum(['CASUAL', 'SICK', 'EMERGENCY']).optional(),
 });
 

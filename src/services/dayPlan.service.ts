@@ -460,7 +460,7 @@ export async function listTeamPlans(
       : Promise.resolve([] as { employee_id: number; source: string }[]),
   ]);
   const checkInOf = new Map(checkIns.map((c) => [c.employee_id, c.source]));
-  const istHour = Number(getISTComponents(new Date()).timeString.slice(0, 2));
+  const timeNow = getISTComponents(new Date()).timeString;
   const presenceFor = (employeeId: number, date: string): Presence | null => {
     const mine = requests.filter(
       (r) => r.employee_id === employeeId && getISTComponents(r.target_date).dateString === date,
@@ -492,7 +492,7 @@ export async function listTeamPlans(
       if (mine.some((r) => r.type === 'LEAVE' && r.status === 'PENDING')) {
         return { kind: 'LEAVE_PENDING', label: 'Leave asked, not approved yet' };
       }
-      return istHour >= 11
+      return timeNow >= '11:30'
         ? { kind: 'ABSENT', label: 'Absent: not checked in' }
         : { kind: 'NOT_IN_YET', label: 'Not checked in yet' };
     }

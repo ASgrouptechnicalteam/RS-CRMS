@@ -41,6 +41,7 @@ import {
   getISTDayOfWeek,
   toHolidayDateKey,
   calculateAttendancePoints,
+  morningTimes,
 } from '../utils/time';
 import { TokenPayload } from '../utils/jwt';
 import { IntegrationMetricsResponse } from '../shared';
@@ -258,10 +259,12 @@ export class AnalyticsService {
     const endOfDay = new Date(startOfDay.getTime() + 24 * 3600 * 1000);
     const active = await this.countActiveEmployees(companyId);
 
-    // Not an exception: the morning before the 10:30 cut-off (nobody can be late
+    // Not an exception: the morning before the on-time cut-off (nobody can be late
     // yet), a person's own week off / swap / comp-off, and company holidays -- except
     // people on an approved duty day, who are expected even on their off day.
-    if (now.hours * 60 + now.minutes < 10 * 60 + 30) return { exceptions: 0, active };
+    if (now.hours * 60 + now.minutes < morningTimes(new Date()).onTimeUntil) {
+      return { exceptions: 0, active };
+    }
     const weekday = getISTDayOfWeek(now.dateString);
     const holiday = await p.companyHoliday.findFirst({
       where: { company_id: companyId, date: toHolidayDateKey(now.dateString) },

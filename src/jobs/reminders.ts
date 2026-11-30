@@ -103,7 +103,7 @@ async function reportsToday(d: Day, ids: number[]) {
   return new Set(rows.map((r) => r.employee_id));
 }
 
-// ---- 1. Not checked in yet (on time until 10:30) ----
+// ---- 1. Not checked in yet (on time until 11:00) ----
 export async function remindCheckIn(d: Day) {
   const staff = await p.employee.findMany({
     where: { status: 'ACTIVE', attendance_required: true, ...notTopRole },
@@ -133,7 +133,7 @@ export async function remindCheckIn(d: Day) {
       id: s.id,
       title: 'You have not checked in yet',
       message:
-        'Scan the QR at the office (or check in from the app if you are working from home). Approved field work marks your attendance by itself. Check-ins after 10:30 are marked late.',
+        'Scan the QR at the office (or check in from the app if you are working from home). Approved field work marks your attendance by itself. Check-ins after 11:00 are marked late.',
       link: '/my-attendance',
     })),
   );
@@ -698,7 +698,7 @@ export const REMINDERS: Reminder[] = [
   { type: 'REMINDER_PROJECT_REVIEWS', from: '10:30', until: '17:00', run: remindProjectReviews },
   { type: 'REMINDER_VISITS_TODAY', from: '08:30', until: '12:00', run: remindVisitsToday },
   { type: 'REMINDER_TASKS_TODAY', from: '09:30', until: '13:00', run: remindTasksDue },
-  { type: 'REMINDER_CHECK_IN', from: '10:00', until: '11:30', run: remindCheckIn },
+  { type: 'REMINDER_CHECK_IN', from: '10:30', until: '11:30', run: remindCheckIn },
   { type: 'REMINDER_HR_QUEUE', from: '10:30', until: '17:00', run: remindHrQueue },
   { type: 'REMINDER_FINANCE_QUEUE', from: '11:00', until: '17:00', run: remindFinanceQueue },
   { type: 'ASSOCIATE_PIPELINE', from: '09:00', until: '11:00', run: refreshAssociatePipelines },

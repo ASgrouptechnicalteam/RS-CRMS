@@ -6,7 +6,12 @@ import { authenticateToken, AuthenticatedRequest, requireRole } from '../middlew
 import { requireAuthz } from '../middleware/authz';
 import { Roles, Permissions } from '../shared';
 import { calculatePerformanceScore, PERFORMANCE_WEIGHTS } from '../services/performance-metric';
-import { getISTComponents, getISTMonthRange, calculateAttendancePoints } from '../utils/time';
+import {
+  getISTComponents,
+  getISTMonthRange,
+  calculateAttendancePoints,
+  morningTimes,
+} from '../utils/time';
 import { AttendanceStatusType } from '../shared';
 import { isManagerOf } from '../utils/hierarchy';
 import { overdueInPeriod } from '../services/taskOverdue';
@@ -417,13 +422,15 @@ router.get('/history', authenticateToken, async (req: AuthenticatedRequest, res:
             : points >= 0.5
               ? 'On-Time Check-In (Grace Period)'
               : 'On-Time Check-In';
+        const { onTimeUntil } = morningTimes(log.check_in_at);
+        const cutoff = `${Math.floor(onTimeUntil / 60)}:${String(onTimeUntil % 60).padStart(2, '0')}`;
         events.push({
           id: `att-present-${log.id}`,
           action: 'PRESENT_CHECKIN',
           title,
           points,
           type: points > 0 ? 'BOOST' : 'NEUTRAL',
-          description: 'Checked in before the 10:30 AM cutoff',
+          description: `Checked in before the ${cutoff} AM cutoff`,
           timestamp: ts,
         });
       }

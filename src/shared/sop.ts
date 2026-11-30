@@ -68,7 +68,7 @@ const B = 'BEFORE_LOGOUT' as const;
 const CHECK_IN = item(
   M,
   'common.check_in',
-  'Check in by 10:30 for full credit. Scan the office QR; on an approved work-from-home day, check in from the app.',
+  'Check in by 11:00 to be on time. Scan the office QR; on an approved work-from-home day, check in from the app.',
   '/my-attendance',
   'CHECKED_IN',
   'ATTENDANCE',

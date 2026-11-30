@@ -81,7 +81,7 @@ const proposalLabel = (type: string) =>
     EARLY_CHECKOUT: 'early logout',
   })[type] || 'late';
 
-// POST /api/v1/attendance/late-proposal - Submit late proposal (< 09:30 AM IST)
+// POST /api/v1/attendance/late-proposal - Submit late proposal (< 10:00 AM IST)
 router.post(
   '/late-proposal',
   authenticateToken,
@@ -90,11 +90,11 @@ router.post(
     try {
       const { hours, minutes } = getISTComponents(new Date());
       const currentMinutes = hours * 60 + minutes;
-      const cutoff930 = 9 * 60 + 30; // 09:30 AM
+      const cutoff = 10 * 60; // 10:00 AM
 
-      if (currentMinutes > cutoff930) {
+      if (currentMinutes > cutoff) {
         return res.status(400).json({
-          error: 'Late proposals must be submitted before 09:30 AM IST on the same day.',
+          error: 'Late proposals must be submitted before 10:00 AM IST on the same day.',
         });
       }
 
@@ -157,7 +157,7 @@ router.post(
       // Check if start_date is >= tomorrow
       // Compare IST calendar dates (the server clock is UTC).
       // Sick leave (MD decision 2026-10-02) may start today if asked
-      // before 11:00 IST; all other leave needs at least a day's notice.
+      // before 11:30 IST (owner, 2026-11-30); all other leave needs at least a day's notice.
       const nowIST = getISTComponents(new Date());
       const todayIST = nowIST.dateString;
       const startDay = String(start_date).slice(0, 10);
@@ -171,9 +171,9 @@ router.post(
               'Leave requests must be submitted at least 1 day in advance (choose "Sick leave" or "Emergency leave" for today).',
           });
         }
-        if (sick && nowIST.hours * 60 + nowIST.minutes >= 11 * 60) {
+        if (sick && nowIST.hours * 60 + nowIST.minutes >= 11 * 60 + 30) {
           return res.status(400).json({
-            error: 'Same-day sick leave must be requested before 11:00 AM.',
+            error: 'Same-day sick leave must be requested before 11:30 AM.',
           });
         }
       }

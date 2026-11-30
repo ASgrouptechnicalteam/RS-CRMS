@@ -133,8 +133,28 @@ export const getISTMonthRange = (
 };
 
 /**
+ * Office hours moved half an hour later on 1 December 2026 (owner, 2026-11-30). Earlier days keep
+ * the old times, so their marks and scores stay the same when they are worked out again.
+ */
+export const LATER_OFFICE_HOURS_FROM = new Date('2026-12-01T00:00:00+05:30');
+
+/** The morning times of that day, in minutes after IST midnight. */
+export const morningTimes = (day: Date) => {
+  const later = day >= LATER_OFFICE_HOURS_FROM ? 30 : 0;
+  return {
+    /** A check-in before this earns +1.0. */
+    fullBonusBefore: 10 * 60 + later,
+    /** A check-in before this earns +0.5. */
+    halfBonusBefore: 10 * 60 + 15 + later,
+    /** The last minute that still counts as on time. */
+    onTimeUntil: 10 * 60 + 30 + later,
+  };
+};
+
+/**
  * Calculates Attendance Status according to RRH Business Rules (IST):
- * 1. FULL_TIME: <= 10:30 AM IST -> PRESENT; 10:31-11:30 -> LATE or APPROVED_LATE;
+ * 1. FULL_TIME: <= 11:00 AM IST (10:30 before 1 December 2026) -> PRESENT; after that up to
+ *    11:30 -> LATE or APPROVED_LATE;
  *    11:31 AM - 1:59 PM -> HALF_DAY or APPROVED_HALF_DAY; >= 2:00 PM -> ABSENT
  *    (or APPROVED_HALF_DAY if an approved late/half-day proposal already
  *    covers the day — an approval shouldn't flip to ABSENT just because the
@@ -162,10 +182,9 @@ export const calculateAttendanceStatus = (
   const { hours, minutes } = getISTComponents(checkInDate);
   const totalMinutes = hours * 60 + minutes;
 
-  const cutoff1030 = 10 * 60 + 30; // 630 minutes
   const cutoff1130 = 11 * 60 + 30; // 690 minutes
 
-  if (totalMinutes <= cutoff1030) {
+  if (totalMinutes <= morningTimes(checkInDate).onTimeUntil) {
     return AttendanceStatus.PRESENT;
   }
 
@@ -199,10 +218,11 @@ export const PERFORMANCE_TIER_CUTOVER = new Date('2026-09-10T00:00:00+05:30');
  * /history, /team, analytics.service.ts's teamPerformance). Replaces the old
  * flat "any PRESENT check-in earns +0.5" rule with a same-window gradient,
  * per the requester's exact spec:
- *   - before 10:00 AM IST            -> +1.0
- *   - 10:00–10:15 AM IST             -> +0.5
- *   - 10:15 AM up to the 10:30 cutoff -> 0.0
- *   - LATE / HALF_DAY (10:30 onward) -> unchanged (-1.0 each)
+ *   - before 10:30 AM IST             -> +1.0
+ *   - 10:30–10:45 AM IST              -> +0.5
+ *   - 10:45 AM up to the 11:00 cutoff -> 0.0
+ *     (each 30 minutes earlier before 1 December 2026, see morningTimes)
+ *   - LATE / HALF_DAY                 -> unchanged (-1.0 each)
  *   - APPROVED_LATE / APPROVED_HALF_DAY -> 0.0 (an approval means "not
  *     penalized", not "still earns the on-time bonus" — this corrects a real
  *     bug where an approved-late check-in previously scored identically to
@@ -245,10 +265,9 @@ export const calculateAttendancePoints = (
 
   const { hours, minutes } = getISTComponents(checkInDate);
   const totalMinutes = hours * 60 + minutes;
-  const cutoff1000 = 10 * 60;
-  const cutoff1015 = 10 * 60 + 15;
+  const { fullBonusBefore, halfBonusBefore } = morningTimes(checkInDate);
 
-  if (totalMinutes < cutoff1000) return 1.0;
-  if (totalMinutes < cutoff1015) return 0.5;
-  return 0.0; // 10:15 up to the existing 10:30 PRESENT cutoff
+  if (totalMinutes < fullBonusBefore) return 1.0;
+  if (totalMinutes < halfBonusBefore) return 0.5;
+  return 0.0; // up to the PRESENT cutoff
 };

@@ -2329,6 +2329,8 @@ model SiteVisitBooking {
   property_id                     Int?
   project_unit_id                 Int?
   telecaller_id                   Int
+  // Who booked it, filled only when the visit has since moved with its lead to someone else.
+  booked_by_id                    Int?
   project_manager_id              Int?
   assigned_agent_id               Int?
   project_id                      Int? // A 2: authoritative project for this visit (all linked properties share it)
@@ -2371,6 +2373,7 @@ model SiteVisitBooking {
   @@index([lead_id])
   @@index([opportunity_id])
   @@index([telecaller_id])
+  @@index([booked_by_id])
   @@index([project_manager_id])
   @@index([assigned_agent_id])
   @@index([status])

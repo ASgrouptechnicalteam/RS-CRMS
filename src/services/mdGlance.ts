@@ -11,7 +11,7 @@ import {
   periodContaining,
   previousComparable,
 } from './counts/period';
-import { dealsIn, dealTotals, visitBookedWhere, visitDoneWhere } from './counts/metrics';
+import { bookerOf, dealsIn, dealTotals, visitBookedWhere, visitDoneWhere } from './counts/metrics';
 import { DEAL_STATUSES } from './counts/deals';
 import { nameOf } from './counts/people';
 
@@ -243,6 +243,7 @@ async function mdRows(companyIds: number[], x: Picked, now: Date) {
     rating: true,
     scheduled_date: true,
     telecaller_id: true,
+    booked_by_id: true,
     assigned_agent_id: true,
     project_manager_id: true,
   };
@@ -337,7 +338,7 @@ async function mdRows(companyIds: number[], x: Picked, now: Date) {
     scheduled_upcoming: dated.filter((v) => !isDone(v) && coming(v)).map(going),
     scheduled_done: dated.filter(isDone).map(going),
     scheduled_missed: dated.filter((v) => !isDone(v) && !coming(v)).map(going),
-    booked_all: booked.map((v) => ({ id: v.id, person: v.telecaller_id })),
+    booked_all: booked.map((v) => ({ id: v.id, person: bookerOf(v) })),
   };
   return {
     lists,

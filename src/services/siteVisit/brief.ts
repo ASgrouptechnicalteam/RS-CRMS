@@ -147,6 +147,13 @@ export async function getVisitBrief(user: TokenPayload, visitId: number) {
   if (!visit) throw new AppError(404, 'Site visit not found, or you do not have access to it');
 
   const companyId: number = visit.lead.company_id;
+  // "Booked by" stays the booker after the visit moves with its lead.
+  const booker = visit.booked_by_id
+    ? await p.employee.findUnique({
+        where: { id: visit.booked_by_id },
+        select: { full_name: true, phone: true },
+      })
+    : visit.telecaller;
   // Blind approval: until the PM accepts, nobody but the booking telecaller and
   // MD / Admin / Marketing Director sees who the customer is (same rule as the list).
   const customerHidden =
@@ -395,9 +402,7 @@ export async function getVisitBrief(user: TokenPayload, visitId: number) {
       preferred_locations: locations,
       tell_the_pm: tellThePm,
       telecaller_note: bookingNote,
-      telecaller: visit.telecaller
-        ? { name: visit.telecaller.full_name, phone: visit.telecaller.phone || null }
-        : null,
+      telecaller: booker ? { name: booker.full_name, phone: booker.phone || null } : null,
       last_calls: calls.map((c: any) => ({
         at: c.created_at,
         outcome: humanise(c.call_outcome),

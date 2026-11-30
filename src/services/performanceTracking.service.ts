@@ -1,6 +1,7 @@
 import { prisma } from '../lib/prisma';
 import { TokenPayload } from '../utils/jwt';
 import { measureMetric } from './targets.service';
+import { visitBookedBy } from './counts/metrics';
 
 const p = prisma;
 
@@ -64,7 +65,7 @@ export class PerformanceTrackingService {
     // 4. Site Visits Completed
     const siteVisitsCompleted = await p.siteVisitBooking.count({
       where: {
-        telecaller_id: targetUserId,
+        ...visitBookedBy(targetUserId),
         completed_at: { gte: startDate, lte: endDate },
         status: 'COMPLETED',
       },

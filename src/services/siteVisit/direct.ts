@@ -198,7 +198,7 @@ export async function recordDirectVisitOutcome(
           status: 'COMPLETED',
           completed_at: new Date(),
           rating: input.rating,
-          feedback_notes: `Direct visit, reported by ${visit.telecaller_id === user.employeeId ? 'the telecaller' : 'staff'}. ${notes}`,
+          feedback_notes: `Direct visit, reported by ${(visit.booked_by_id ?? visit.telecaller_id) === user.employeeId ? 'the telecaller' : 'staff'}. ${notes}`,
         },
       });
       await tx.leadActivity.create({

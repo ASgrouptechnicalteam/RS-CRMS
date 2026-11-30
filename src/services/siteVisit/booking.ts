@@ -123,7 +123,23 @@ export async function listVisits(
     }
   }
 
-  return visits;
+  return withBookers(visits);
+}
+
+/** Adds `booked_by` to visits that have moved to someone else since they were booked. */
+async function withBookers<T extends { booked_by_id: number | null }>(visits: T[]) {
+  const ids = [...new Set(visits.map((v) => v.booked_by_id).filter((x): x is number => !!x))];
+  const people = ids.length
+    ? await p.employee.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, employee_code: true, full_name: true, phone: true },
+      })
+    : [];
+  const byId = new Map(people.map((e) => [e.id, e]));
+  return visits.map((v) => ({
+    ...v,
+    booked_by: v.booked_by_id ? byId.get(v.booked_by_id) || null : null,
+  }));
 }
 
 /** bookVisit: create the booking (REQUESTED) + property links, auto-route to PENDING_ACCEPTANCE. */

@@ -1,4 +1,5 @@
 import { prisma } from '../lib/prisma';
+import { visitBookedBy } from './counts/metrics';
 
 /**
  * What a Channel Partner Manager did with associates in a period, counted from the Associates page records
@@ -69,7 +70,7 @@ export async function associateWork(
     }),
     p.siteVisitBooking.count({
       where: {
-        telecaller_id: employeeId,
+        ...visitBookedBy(employeeId),
         status: { not: 'CANCELLED' },
         created_at: when,
         lead: { associate_id: { not: null } },

@@ -250,6 +250,17 @@ export const visitDoneWhere = (range: Range): Prisma.SiteVisitBookingWhereInput 
   status: 'COMPLETED',
   completed_at: inRange(range),
 });
+/**
+ * Booking credit. telecaller_id is who handles the visit now (it moves with the lead);
+ * booked_by_id keeps the person who booked it, once the two differ.
+ */
+export const visitBookedBy = (
+  who: number | { in: number[] },
+): Prisma.SiteVisitBookingWhereInput => ({
+  OR: [{ booked_by_id: who }, { booked_by_id: null, telecaller_id: who }],
+});
+export const bookerOf = (v: { booked_by_id: number | null; telecaller_id: number }) =>
+  v.booked_by_id ?? v.telecaller_id;
 export const visitBookedWhere = (range: Range): Prisma.SiteVisitBookingWhereInput => ({
   visit_type: { in: ['SCHEDULED', 'DIRECT'] },
   status: { not: 'CANCELLED' },
@@ -545,10 +556,10 @@ export async function personStats(
       _count: { _all: true },
     }),
     p.siteVisitBooking.groupBy({
-      by: ['telecaller_id'],
+      by: ['telecaller_id', 'booked_by_id'],
       where: {
         lead,
-        telecaller_id: { in: ids },
+        ...visitBookedBy({ in: ids }),
         ...(range.all
           ? { visit_type: { in: ['SCHEDULED', 'DIRECT'] }, status: { not: 'CANCELLED' } }
           : visitBookedWhere(range)),
@@ -598,7 +609,7 @@ export async function personStats(
     if (s) s.qualified += q._count._all;
   }
   for (const v of booked) {
-    const s = get(v.telecaller_id);
+    const s = get(bookerOf(v));
     if (s) s.visits_booked += v._count._all;
   }
   for (const v of byAgent) {
@@ -641,12 +652,12 @@ export async function assistsFor(deals: Deal[]): Promise<Map<number, number>> {
     }),
     p.siteVisitBooking.findMany({
       where: { lead_id: { in: leadIds }, status: 'COMPLETED' },
-      select: { lead_id: true, telecaller_id: true, completed_at: true },
+      select: { lead_id: true, telecaller_id: true, booked_by_id: true, completed_at: true },
       orderBy: { completed_at: 'asc' },
     }),
   ]);
   const lastVisitBy = new Map<number, number>();
-  for (const v of visits) lastVisitBy.set(v.lead_id, v.telecaller_id);
+  for (const v of visits) lastVisitBy.set(v.lead_id, bookerOf(v));
   const leadById = new Map(leads.map((l) => [l.id, l]));
   for (const d of deals) {
     if (!d.origin_lead_id) continue;

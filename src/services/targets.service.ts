@@ -6,6 +6,7 @@ import { DEAL_STATUSES } from './counts/deals';
 import { PLATFORM_KINDS, Platform, WORK_LOG_ACTION, parseWorkLog } from '../routes/workLog';
 import {
   bookingIdsConfirmedIn,
+  visitBookedBy,
   visitBookedWhere,
   visitDoneBy,
   visitDoneWhere,
@@ -196,7 +197,7 @@ export async function measureMetric(
       });
     case 'VISITS_BOOKED':
       return p.siteVisitBooking.count({
-        where: { telecaller_id: employeeId, ...visitBookedWhere({ start, end }) },
+        where: { ...visitBookedBy(employeeId), ...visitBookedWhere({ start, end }) },
       });
     case 'VISITS_COMPLETED':
       return p.siteVisitBooking.count({
@@ -252,7 +253,7 @@ export async function measureMetric(
     case 'VISITS_DONE_FOR_LEADS':
       return p.siteVisitBooking.count({
         where: {
-          telecaller_id: employeeId,
+          ...visitBookedBy(employeeId),
           status: 'COMPLETED',
           completed_at: { gte: start, lt: end },
         },

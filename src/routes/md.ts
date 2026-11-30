@@ -24,6 +24,7 @@ import { OPEN_TASK_STATUSES } from '../services/taskOverdue';
 
 import { dayInfoMany, TEAM_REQUEST_TYPES } from '../services/workCalendar';
 import { listTeamPlans } from '../services/dayPlan.service';
+import { bookerOf, visitBookedBy } from '../services/counts/metrics';
 
 const router = Router();
 
@@ -336,6 +337,11 @@ const dayOfPeople =
       ]);
       const countOf = (rows: any[], key: string, empId: number) =>
         rows.find((r) => r[key] === empId)?._count._all || 0;
+      // One row per booker and current handler, so a person's visits are added up.
+      const countBooked = (
+        rows: { booked_by_id: number | null; telecaller_id: number; _count: { _all: number } }[],
+        empId: number,
+      ) => rows.reduce((n, r) => (bookerOf(r) === empId ? n + r._count._all : n), 0);
 
       // A "new" call is the first call ever made to a lead, credited to whoever made it; every
       // other call is a follow-up (owner, 2026-11-21: calls are required for every role, so every
@@ -401,13 +407,13 @@ const dayOfPeople =
         ).length;
       // Telecallers: visits they scheduled today, and visits of their leads that were completed today.
       const visitsScheduled = await p.siteVisitBooking.groupBy({
-        by: ['telecaller_id'],
-        where: { telecaller_id: { in: ids }, created_at: inDay, status: { not: 'CANCELLED' } },
+        by: ['telecaller_id', 'booked_by_id'],
+        where: { ...visitBookedBy({ in: ids }), created_at: inDay, status: { not: 'CANCELLED' } },
         _count: { _all: true },
       });
       const visitsDoneForLeads = await p.siteVisitBooking.groupBy({
-        by: ['telecaller_id'],
-        where: { telecaller_id: { in: ids }, status: 'COMPLETED', completed_at: inDay },
+        by: ['telecaller_id', 'booked_by_id'],
+        where: { ...visitBookedBy({ in: ids }), status: 'COMPLETED', completed_at: inDay },
         _count: { _all: true },
       });
       // Code updates (commits on the main branch) credited to each person.
@@ -670,8 +676,8 @@ const dayOfPeople =
           calls_new: firstCallsToday(e.id),
           calls_followup: calls - firstCallsToday(e.id),
           visits_booked: count(e.id, ['SITE_VISIT_REQUESTED', 'SITE_VISIT_BOOKED']),
-          visits_scheduled: countOf(visitsScheduled, 'telecaller_id', e.id),
-          visits_done_for_leads: countOf(visitsDoneForLeads, 'telecaller_id', e.id),
+          visits_scheduled: countBooked(visitsScheduled, e.id),
+          visits_done_for_leads: countBooked(visitsDoneForLeads, e.id),
           code_updates: countOf(codeUpdates, 'employee_id', e.id),
           bookings_today: countOf(bookingsToday, 'assigned_employee_id', e.id),
           listings_added: countOf(propertiesAdded, 'created_by_id', e.id),

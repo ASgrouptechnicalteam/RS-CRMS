@@ -19,13 +19,37 @@ const isManagement = (user: TokenPayload) =>
     [Roles.MD, Roles.ADMIN, Roles.HR_MANAGER, Roles.MARKETING_DIRECTOR].includes(r as any),
   );
 
+/** What the new owner is told about visits that have not happened yet. */
+async function openVisitsLine(leadId: number) {
+  const visits = await p.siteVisitBooking.findMany({
+    where: { lead_id: leadId, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
+    select: { booking_code: true, scheduled_date: true, visit_type: true },
+    orderBy: { scheduled_date: 'asc' },
+  });
+  return visits
+    .map((v) => {
+      const when = v.scheduled_date.toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: 'numeric',
+        month: 'short',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+      const direct =
+        v.visit_type === 'DIRECT' ? ' (direct visit: record whether the customer came)' : '';
+      return ` Open site visit ${v.booking_code} on ${when}${direct}.`;
+    })
+    .join('');
+}
+
 /**
  * Hand a lead to a colleague.
  *
  * Who: the lead's current owner, or management. Why it is more than a reassign:
  * the lead record moves, but so must everything that hangs off the owner --
  * their open call-back tasks, the opportunity's owner and the telecaller on
- * visits that have not happened yet -- otherwise the previous owner keeps
+ * visits that have not happened yet (the booking stays counted for whoever
+ * booked it) -- otherwise the previous owner keeps
  * getting reminders (and overdue marks) for a lead that is no longer theirs.
  * Every transfer needs a reason, is written to the audit log, and tells both
  * people. A lead being booked or already booked/dropped is not transferable by
@@ -109,10 +133,14 @@ export async function transferLead(
       message,
       link: `/leads/${leadId}`,
     }).catch((e) => logger.error('[transfer] notify failed:', e));
+  const visitsLine = await openVisitsLine(leadId).catch((e) => {
+    logger.error('[transfer] open visits could not be read:', e);
+    return '';
+  });
   await note(
     target.id,
     'A lead was transferred to you',
-    `${lead.customer_name} (${lead.lead_code}) now belongs to you. Reason: ${trimmedReason}`,
+    `${lead.customer_name} (${lead.lead_code}) now belongs to you. Reason: ${trimmedReason}${visitsLine}`,
   );
   if (previousOwnerId && previousOwnerId !== user.employeeId) {
     await note(
@@ -181,6 +209,16 @@ export async function moveLeadOwnership(
         data: { owner_id: toEmployeeId },
       })
     ).count;
+    // Keep the name of whoever booked: the booking stays counted for them.
+    await tx.siteVisitBooking.updateMany({
+      where: {
+        lead_id: lead.id,
+        telecaller_id: previousOwnerId,
+        booked_by_id: null,
+        status: { notIn: ['COMPLETED', 'CANCELLED'] },
+      },
+      data: { booked_by_id: previousOwnerId },
+    });
     movedVisits = (
       await tx.siteVisitBooking.updateMany({
         where: {

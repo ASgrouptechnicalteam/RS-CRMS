@@ -24,6 +24,7 @@ export async function getUnclaimedLeads(user: TokenPayload) {
       company_id: user.roles.includes(Roles.ADMIN) ? undefined : { in: companyIds },
       assigned_to_id: null,
       cp_owner_id: null,
+      referred_to_cp_id: null,
       status: 'NEW',
     },
     include: {
@@ -79,7 +80,8 @@ async function buildFilteredLeadWhere(user: TokenPayload, filters: LeadListFilte
     extra.push({ assigned_to_id: user.employeeId });
   }
   if (filters.ids) extra.push({ id: { in: filters.ids } });
-  if (filters.unassigned) extra.push({ assigned_to_id: null, cp_owner_id: null });
+  if (filters.unassigned)
+    extra.push({ assigned_to_id: null, cp_owner_id: null, referred_to_cp_id: null });
   if (filters.created_from) extra.push({ created_at: { gte: filters.created_from } });
   if (filters.created_to) extra.push({ created_at: { lt: filters.created_to } });
   const q = filters.q?.trim();
@@ -278,7 +280,12 @@ export async function getDistributionMonitor(companyId: number) {
 
   const totalLeadsCount = await p.lead.count({ where: { company_id: companyId } });
   const unassignedCount = await p.lead.count({
-    where: { company_id: companyId, assigned_to_id: null, cp_owner_id: null },
+    where: {
+      company_id: companyId,
+      assigned_to_id: null,
+      cp_owner_id: null,
+      referred_to_cp_id: null,
+    },
   });
 
   return { totalLeadsCount, unassignedCount, telecallers: monitorData };

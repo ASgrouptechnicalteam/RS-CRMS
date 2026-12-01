@@ -279,12 +279,12 @@ const withAssociateCalls =
 const CPM_FIELDS: FieldDef[] = [
   {
     id: 'existingProspectsFollowup',
-    label: 'Existing prospects followed up',
+    label: 'Team leads followed up',
     recorded: withAssociateCalls(['ASSOCIATE_CALL'], 'repeat'),
   },
   {
     id: 'newCalls',
-    label: 'New calls (new associates)',
+    label: 'New calls (new team leads)',
     recorded: withAssociateCalls(['ASSOCIATE_NEW_CALL'], 'first'),
   },
   {
@@ -306,7 +306,7 @@ const CPM_FIELDS: FieldDef[] = [
   },
   ...(
     [
-      ['newProspects', 'New prospects', ['ASSOCIATE_PROSPECT'], null],
+      ['newProspects', 'New team leads', ['ASSOCIATE_PROSPECT'], null],
       [
         'associateOfficeVisits',
         "Associates' office visits",

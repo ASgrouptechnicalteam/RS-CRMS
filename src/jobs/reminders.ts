@@ -594,14 +594,14 @@ export async function remindAssociateCalls(d: Day) {
     const c = await associateCallsToday(m.id, d);
     if (c.left === 0 && c.open_office_visits === 0) continue;
     const parts = [
-      c.left > 0 ? `${c.left} associate${c.left === 1 ? '' : 's'} still to call` : '',
+      c.left > 0 ? `${c.left} ${c.left === 1 ? 'person' : 'people'} still to call` : '',
       c.open_office_visits > 0
         ? `${c.open_office_visits} office visit${c.open_office_visits === 1 ? '' : 's'} to close`
         : '',
     ].filter(Boolean);
     targets.push({
       id: m.id,
-      title: 'Associate calls still to make',
+      title: 'Calls still to make',
       message: `Today you have ${parts.join(' and ')}.${c.called ? ` You have called ${c.called} so far.` : ''}`,
       link: '/associates',
     });
@@ -623,7 +623,7 @@ export async function escalateAssociateCalls(d: Day) {
   }
   const targets = [...per].map(([id, lines]) => ({
     id,
-    title: 'Associate calls are behind today',
+    title: 'Team calls are behind today',
     message: `${lines.slice(0, 4).join('; ')}${lines.length > 4 ? ` and ${lines.length - 4} more` : ''}.`,
     link: '/associates?tab=report',
   }));

@@ -30,6 +30,7 @@ export async function distributeUnassignedPoolLeads(companyId: number) {
       status: 'NEW',
       assigned_to_id: null,
       ownership_type: 'POOL',
+      referred_to_cp_id: null, // already with a channel partner
     },
     orderBy: { created_at: 'asc' }, // Oldest first
   });

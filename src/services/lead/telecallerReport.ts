@@ -80,7 +80,12 @@ export async function getTelecallerReport(
   if (!employee) throw new AppError(404, 'Employee not found');
 
   const mine = { assigned_to_id: employeeId, company_id: user.companyId };
-  const notCalled = { activities: { none: { activity_type: 'CALL_LOGGED' } } };
+  // A lead with a channel partner (or associate) is not waiting for this person's call.
+  const notCalled = {
+    activities: { none: { activity_type: 'CALL_LOGGED' } },
+    referred_to_cp_id: null,
+    referred_to_associate_id: null,
+  };
   // Leads they worked on (any activity) that now sit with someone else.
   const moved = {
     company_id: user.companyId,

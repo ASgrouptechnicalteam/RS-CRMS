@@ -118,10 +118,10 @@ const ROLE_PRESETS: Record<
     targets_json: { newProspects: 10, associateSiteVisits: 5, associateOfficeVisits: 3 },
     form_schema_json: [
       ...[
-        ['existingProspectsFollowup', 'Existing prospects followed up'],
-        ['newCalls', 'New calls (new associates)'],
+        ['existingProspectsFollowup', 'Team leads followed up'],
+        ['newCalls', 'New calls (new team leads)'],
         ['totalCalls', 'Total calls made'],
-        ['newProspects', 'New prospects'],
+        ['newProspects', 'New team leads'],
         ['associateOfficeVisits', "Associates' office visits"],
         ['enrollments', 'Enrollments'],
         ['associateSiteVisits', 'Associate site visits'],

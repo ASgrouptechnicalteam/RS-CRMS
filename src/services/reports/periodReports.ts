@@ -1349,7 +1349,7 @@ async function channelReport(ctx: Ctx): Promise<Partial<ReportDoc>> {
   const KINDS: [string, string, string[], (w: typeof now) => number][] = [
     ['calls', 'Associate calls', ['ASSOCIATE_CALL', 'ASSOCIATE_NEW_CALL'], (w) => w.calls],
     ['agreed', 'Agreed to work with us', [], (w) => w.agreed],
-    ['prospects', 'New prospects', ['ASSOCIATE_PROSPECT'], () => 0],
+    ['prospects', 'New team leads', ['ASSOCIATE_PROSPECT'], () => 0],
     ['office', 'Office visits', ['ASSOCIATE_OFFICE_VISIT'], (w) => w.office_visits],
     ['enrollments', 'Enrollments', ['ASSOCIATE_ENROLLMENT'], (w) => w.enrolled],
     ['site', 'Associate site visits', ['ASSOCIATE_SITE_VISIT'], (w) => w.site_visits],

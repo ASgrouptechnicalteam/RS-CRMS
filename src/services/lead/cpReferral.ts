@@ -9,7 +9,8 @@ import { AppError } from './errors';
 const p = prisma;
 
 /**
- * Refer a company lead to an external channel partner (2026-11-23).
+ * Transfer a company lead to an external channel partner (2026-11-23; at any open stage since
+ * 2026-12-01).
  *
  * The lead stays ours: the owner keeps the credit and every record. Referring only
  * (1) opens a CpReferral, the partner's separate "Referred by RRH" inbox, which never
@@ -19,7 +20,10 @@ const p = prisma;
  * told (jobs/reminders.ts) and take it back by hand.
  */
 
-/** Only leads that are far enough along to be worth a partner's time. */
+/** A channel partner can be given a lead at any stage until it is closed (owner, 2026-12-01). */
+export const CP_CLOSED_STATUSES = ['BOOKED', 'DROPPED'];
+
+/** Associates only: leads that are far enough along to be worth their time. */
 export const REFERRABLE_STATUSES = [
   'SITE_VISIT_SCHEDULED',
   'SITE_VISIT_COMPLETED',
@@ -70,17 +74,19 @@ export async function referLead(
   if (lead.assigned_to_id !== user.employeeId && !canManage(user)) {
     throw new AppError(
       403,
-      'Only the person who owns this lead, the MD or a Sales Manager can refer it',
+      'Only the person who owns this lead, the MD or a Sales Manager can transfer it to a channel partner',
     );
   }
-  if (!REFERRABLE_STATUSES.includes(lead.status)) {
+  if (CP_CLOSED_STATUSES.includes(lead.status)) {
     throw new AppError(
       409,
-      'A lead can be referred to a channel partner once a site visit is scheduled, or at negotiation or booking in progress',
+      `A ${lead.status.toLowerCase()} lead cannot be transferred to a channel partner`,
     );
   }
   if (lead.referred_to_cp_id)
     throw new AppError(409, 'This lead is already with a channel partner');
+  if (lead.referred_to_associate_id)
+    throw new AppError(409, 'This lead is with an associate. Take it back first.');
 
   const partner = await p.employee.findFirst({
     where: {
@@ -114,7 +120,7 @@ export async function referLead(
         lead_id: lead.id,
         actor_id: user.employeeId,
         activity_type: 'REFERRED_TO_PARTNER',
-        notes: `Referred to channel partner ${partnerName} at ${lead.status}.${brief ? ` Brief: ${brief}` : ''}`,
+        notes: `Transferred to channel partner ${partnerName} at ${lead.status}.${brief ? ` Brief: ${brief}` : ''}`,
       },
     });
     await tx.auditEvent.create({
@@ -129,7 +135,7 @@ export async function referLead(
     return r;
   });
 
-  // Tell the partner, and the MD when someone other than the MD referred it.
+  // Tell the partner, and the MD when someone other than the MD transferred it.
   const note = (employeeId: number, type: string, title: string, message: string, link: string) =>
     notifyEmployee(employeeId, { type, title, message, link }).catch((e) =>
       logger.error('[cpReferral] notify failed:', e),
@@ -154,8 +160,8 @@ export async function referLead(
       await note(
         md.id,
         'CP_REFERRAL_SENT',
-        'A lead was referred to a channel partner',
-        `${lead.customer_name} (${lead.lead_code}) was referred to ${partnerName}.`,
+        'A lead was transferred to a channel partner',
+        `${lead.customer_name} (${lead.lead_code}) was transferred to ${partnerName}.`,
         `/leads/${lead.id}`,
       );
     }
@@ -182,7 +188,7 @@ export async function takeBackLead(user: TokenPayload, leadId: number, reason: s
   if (!allowed) {
     throw new AppError(
       403,
-      'Only the owner, the person who referred it, the MD or a Sales Manager can take it back',
+      'Only the owner, the person who transferred it, the MD or a Sales Manager can take it back',
     );
   }
 

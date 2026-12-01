@@ -10,7 +10,12 @@ import { findBestAssigneeForLead } from '../../utils/distributionService';
 import { notifyEmployee } from '../../utils/notifyEmployee';
 import { logger } from '../../utils/logger';
 import { cleanPhone } from '../../shared/zodHelpers';
-import { associateIdForNewLead, associateScope } from '../associate.service';
+import {
+  associateIdForNewLead,
+  associateScope,
+  LOGIN_STAGES,
+  ONLY_REGISTERED,
+} from '../associate.service';
 const p = prisma;
 
 export async function createLead(
@@ -280,6 +285,9 @@ export async function createLead(
       })
     : null;
   if (dto.associate_id && !chosen) throw new AppError(404, 'Associate not found');
+  if (chosen && !LOGIN_STAGES.includes(chosen.pipeline)) {
+    throw new AppError(400, ONLY_REGISTERED);
+  }
   const fromAssociate =
     !!chosen ||
     (isChannelPartner && (dto.source === 'ASSOCIATE' || !!dto.external_agent_name?.trim()));
@@ -300,6 +308,18 @@ export async function createLead(
         phone: dto.external_agent_phone,
         code: dto.external_agent_associate_id,
       };
+  // A customer typed in as coming from an associate must match a registered one (owner, 2026-12-01).
+  if (fromAssociate && !chosen) {
+    const id = await associateIdForNewLead(
+      user.companyId,
+      dto.external_agent_associate_id,
+      dto.external_agent_phone,
+    );
+    const registered = id
+      ? await p.associate.count({ where: { id, pipeline: { in: LOGIN_STAGES } } })
+      : 0;
+    if (!registered) throw new AppError(400, ONLY_REGISTERED);
+  }
   // Linked to the associate's record when the code or phone matches exactly one.
   const associateId = chosen
     ? chosen.id

@@ -249,19 +249,20 @@ export const SOP_BY_ROLE: Record<string, RoleSop> = {
   'Channel partner manager': {
     role: 'Channel partner manager',
     title: 'Channel Partner Manager',
-    summary: 'Keep in touch with associates and log every contact.',
+    summary:
+      'Call team leads to join, and look after registered associates, their site visits and bookings.',
     items: [
       CHECK_IN,
       item(
         M,
         'cpm.associates',
-        'Look at your associates and pick who to contact today, starting with those not contacted lately.',
+        'Open Team leads and associates and call who is due today, starting with those not contacted lately.',
         '/dashboard',
       ),
       item(
         D,
         'cpm.log',
-        'Log each associate call, new prospect, office visit, enrollment, site visit and booking in the Work Log as it happens.',
+        "Log each call, new team lead, office visit and registration as it happens. Enter your associates' site visits and bookings.",
         '/my-day',
       ),
       TASKS,

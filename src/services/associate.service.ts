@@ -35,6 +35,43 @@ export const PIPELINES = [
 ] as const;
 export const PROSPECT_STAGES = ['INVITED', 'CONTACTED', 'AGREED', 'DOCUMENTS'];
 export const LOGIN_STAGES = ['ENROLLED', 'ACTIVE', 'DORMANT'];
+
+// Two kinds of people (owner, 2026-12-01). A team lead is someone we call and ask to join. An associate has
+// registered: only they give us customers, site visits and bookings.
+export type PersonKind = 'TEAM_LEAD' | 'ASSOCIATE';
+export const ONLY_REGISTERED =
+  'Only a registered associate can give a customer. Ask them to fill the registration form first.';
+const JOIN_BY_FORM = 'A team lead becomes an associate through the registration form.';
+
+export const isRegistered = (a: { pipeline: string; enrolled_at?: Date | null }) =>
+  LOGIN_STAGES.includes(a.pipeline) || (a.pipeline === 'LEFT' && !!a.enrolled_at);
+
+/** Someone who joined and later stopped working with us stays on the associates' side. */
+const kindWhere = (kind: PersonKind): Prisma.AssociateWhereInput => ({
+  OR: [
+    { pipeline: { in: kind === 'ASSOCIATE' ? LOGIN_STAGES : PROSPECT_STAGES } },
+    { pipeline: 'LEFT', enrolled_at: kind === 'ASSOCIATE' ? { not: null } : null },
+  ],
+});
+
+/** Registered associates only, for the pick lists when a customer or a booking is entered. */
+export async function listRegistered(user: TokenPayload) {
+  const rows = await p.associate.findMany({
+    where: { AND: [await associateScope(user), { pipeline: { in: LOGIN_STAGES } }] },
+    select: { full_name: true, phone: true, associate_code: true },
+    orderBy: { full_name: 'asc' },
+    take: 5000,
+  });
+  return {
+    associates: rows.map((a) => ({
+      name: a.full_name,
+      phone: a.phone,
+      // Someone without an ID is identified by their mobile number.
+      associate_id: a.associate_code || a.phone,
+      company: null,
+    })),
+  };
+}
 export const OUTCOMES = [
   'REACHED',
   'NO_ANSWER',
@@ -227,10 +264,11 @@ const SUMMARY_SELECT = {
 
 export async function listAssociates(
   user: TokenPayload,
-  q: { search?: string; pipeline?: string; owner?: string; page?: number },
+  q: { search?: string; pipeline?: string; kind?: string; owner?: string; page?: number },
 ) {
   const scope = await associateScope(user);
   const and: Prisma.AssociateWhereInput[] = [scope];
+  if (q.kind === 'TEAM_LEAD' || q.kind === 'ASSOCIATE') and.push(kindWhere(q.kind));
   const s = q.search?.trim();
   if (s) {
     const digits = s.replace(/\D/g, '');
@@ -367,9 +405,11 @@ export async function createAssociate(user: TokenPayload, body: AssociateInput) 
   const phone = tenDigits(body.phone);
   if (!/^\d{10}$/.test(phone)) throw new AppError(400, 'Enter a 10-digit mobile number');
   await phoneTaken(user, companyId, phone);
-  const code = cleanCode(body.associate_code);
-  if (code) await codeTaken(companyId, code);
-  const pipeline = body.pipeline || (code ? 'ENROLLED' : 'INVITED');
+  // Whoever is added by hand is a new team lead; the registration form makes them an associate.
+  const pipeline = body.pipeline || 'INVITED';
+  if (cleanCode(body.associate_code) || LOGIN_STAGES.includes(pipeline)) {
+    throw new AppError(400, JOIN_BY_FORM);
+  }
   const owner =
     body.owner_cpm_id !== undefined
       ? await checkOwner(user, companyId, body.owner_cpm_id)
@@ -381,13 +421,11 @@ export async function createAssociate(user: TokenPayload, body: AssociateInput) 
       company_id: companyId,
       full_name: body.full_name!.trim(),
       phone,
-      associate_code: code,
       email: body.email?.trim() || null,
       designation: body.designation?.trim() || null,
       upline_id: await checkUpline(companyId, null, body.upline_id ?? null),
       owner_cpm_id: owner,
       pipeline,
-      enrolled_at: pipeline === 'ENROLLED' ? new Date() : null,
       notes: body.notes?.trim() || null,
       next_follow_up_at: body.next_follow_up_at ? parseDay(body.next_follow_up_at) : null,
       source: 'MANUAL',
@@ -407,8 +445,10 @@ export async function updateAssociate(user: TokenPayload, id: number, body: Asso
     await phoneTaken(user, a.company_id, phone, a.id);
     data.phone = phone;
   }
+  const registered = isRegistered(a);
   if (body.associate_code !== undefined) {
     const code = cleanCode(body.associate_code);
+    if (code && !registered && code !== a.associate_code) throw new AppError(400, JOIN_BY_FORM);
     if (code) await codeTaken(a.company_id, code, a.id);
     data.associate_code = code;
   }
@@ -424,9 +464,16 @@ export async function updateAssociate(user: TokenPayload, id: number, body: Asso
     data.next_follow_up_at = body.next_follow_up_at ? parseDay(body.next_follow_up_at) : null;
   }
   if (body.pipeline !== undefined && body.pipeline !== a.pipeline) {
+    if (!registered && LOGIN_STAGES.includes(body.pipeline)) {
+      throw new AppError(400, JOIN_BY_FORM);
+    }
+    if (registered && PROSPECT_STAGES.includes(body.pipeline)) {
+      throw new AppError(400, 'A registered associate cannot go back to being a team lead.');
+    }
+    // Remembered, so someone who joined and then left stays on the associates' side.
+    if (registered && !a.enrolled_at) data.enrolled_at = new Date();
     data.pipeline = body.pipeline;
     data.pipeline_changed_at = new Date();
-    if (body.pipeline === 'ENROLLED' && !a.enrolled_at) data.enrolled_at = new Date();
   }
   return p.associate.update({ where: { id: a.id }, data });
 }

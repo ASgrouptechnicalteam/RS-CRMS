@@ -14,6 +14,7 @@ import {
   REPORTS,
   associatePortalEnabled,
   backfillLeads,
+  listRegistered,
   createAssociate,
   getAssociate,
   getQueue,
@@ -129,12 +130,18 @@ router.get(
     listAssociates(req.user!, {
       search: typeof req.query.search === 'string' ? req.query.search : undefined,
       pipeline: typeof req.query.pipeline === 'string' ? req.query.pipeline : undefined,
+      kind: typeof req.query.kind === 'string' ? req.query.kind : undefined,
       owner: typeof req.query.owner === 'string' ? req.query.owner : undefined,
       page: Number(req.query.page) || 1,
     }),
   ),
 );
 // The associates report: a week per manager against the week before, and who needs a call (before '/:id').
+router.get(
+  '/registered',
+  handle((req) => listRegistered(req.user!)),
+);
+
 router.get(
   '/report',
   handle((req) =>

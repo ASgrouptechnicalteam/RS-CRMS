@@ -628,6 +628,9 @@ export const RolePermissionsMatrix: Record<RoleName, string[]> = {
     Permissions.EXPENSES_CREATE,
     Permissions.EXPENSES_READ_OWN,
     Permissions.CUSTOMERS_CONVERT,
+    // Enters the bookings of associates' customers while the sales portal is not ready.
+    Permissions.BOOKINGS_READ,
+    Permissions.BOOKINGS_FORM_SUBMIT,
     Permissions.COMPLAINTS_CREATE,
   ],
 

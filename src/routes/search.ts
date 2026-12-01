@@ -1,4 +1,5 @@
 import { pmScope } from '../authz/pmScope';
+import { managerBookingScope } from '../services/managerBookings';
 import { Router, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
@@ -72,6 +73,7 @@ router.get('/', authenticateToken, async (req: AuthenticatedRequest, res: Respon
               company_id: user.companyId,
               booking_code: { contains: q },
               ...pmScope.booking(user),
+              AND: [managerBookingScope(user)],
             },
             take: 5,
             select: {

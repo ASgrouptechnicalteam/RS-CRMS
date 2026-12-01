@@ -53,6 +53,9 @@ export async function claimLead(user: TokenPayload, leadId: number) {
   if (lead.cp_owner_id) {
     throw new AppError(409, "This is a channel partner's customer. It cannot be claimed.");
   }
+  if (lead.referred_to_cp_id) {
+    throw new AppError(409, 'This lead is with a channel partner. It cannot be claimed.');
+  }
   if (lead.assigned_to_id !== null) {
     throw new AppError(409, 'This lead has already been claimed by someone else');
   }
@@ -67,7 +70,7 @@ export async function claimLead(user: TokenPayload, leadId: number) {
     // write takes the row lock and only succeeds while the lead is still
     // unclaimed; the loser blocks on the lock, then sees count 0.
     const claimed = await tx.lead.updateMany({
-      where: { id: leadId, assigned_to_id: null, status: 'NEW' },
+      where: { id: leadId, assigned_to_id: null, status: 'NEW', referred_to_cp_id: null },
       data: { assigned_to_id: user.employeeId },
     });
     if (claimed.count === 0) {

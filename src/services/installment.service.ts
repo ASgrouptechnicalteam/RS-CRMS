@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma';
 import { PrismaClient, Installment } from '@prisma/client';
 import { TokenPayload } from '../utils/jwt';
 import { BookingPolicy } from '../policies/booking.policy';
+import { isManagerOnly, managerMaySee } from './managerBookings';
 
 const p = prisma;
 
@@ -94,7 +95,10 @@ export class InstallmentService {
       throw new AppError(404, 'Booking not found');
     }
 
-    if (!BookingPolicy.canView(user, booking) || !(await pmMaySee(user, 'booking', booking.id))) {
+    const allowed = isManagerOnly(user)
+      ? await managerMaySee(user, booking.id)
+      : BookingPolicy.canView(user, booking) && (await pmMaySee(user, 'booking', booking.id));
+    if (!allowed) {
       throw new AppError(403, 'You do not have access to this booking');
     }
 

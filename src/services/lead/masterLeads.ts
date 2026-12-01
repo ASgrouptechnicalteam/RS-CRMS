@@ -36,6 +36,8 @@ export const uncalledAssigned = (employeeId: number) => ({
   assignment_type: DAILY_ASSIGNMENT,
   status: { in: ['NEW', 'ASSIGNED'] },
   activities: { none: { activity_type: 'CALL_LOGGED' } },
+  referred_to_cp_id: null, // with a channel partner: not theirs to call
+  referred_to_associate_id: null,
 });
 
 const activeGroup = async (user: TokenPayload, groupId: number) => {
@@ -65,7 +67,11 @@ export async function ensureOnlyNumbersGroup(user: TokenPayload) {
   }
   try {
     return await p.masterLeadGroup.create({
-      data: { company_id: user.companyId, name: ONLY_NUMBERS_GROUP, created_by_id: user.employeeId },
+      data: {
+        company_id: user.companyId,
+        name: ONLY_NUMBERS_GROUP,
+        created_by_id: user.employeeId,
+      },
     });
   } catch (e) {
     // Two uploads started together: the other one made it first.
@@ -276,6 +282,8 @@ export async function getOverview(user: TokenPayload) {
         assignment_type: DAILY_ASSIGNMENT,
         status: { in: ['NEW', 'ASSIGNED'] },
         activities: { none: { activity_type: 'CALL_LOGGED' } },
+        referred_to_cp_id: null,
+        referred_to_associate_id: null,
       },
       select: { assigned_to_id: true, assigned_at: true },
     }),

@@ -7,6 +7,12 @@ import { PrismaClient, Prisma } from '@prisma/client';
 import { TokenPayload } from '../utils/jwt';
 import { AppError } from './lead/errors';
 import { BookingPolicy } from '../policies/booking.policy';
+import {
+  bookingAssociate,
+  isManagerOnly,
+  managerBookingScope,
+  managerMaySee,
+} from './managerBookings';
 import { Roles } from '../shared';
 import { getAccessibleCompanyIds } from '../authz/dataScope';
 import { randomBytes } from 'crypto';
@@ -182,7 +188,11 @@ export class BookingService {
       // `only`: exactly the records of an MD dashboard list (it covers the MD's companies).
       where: only
         ? { id: { in: only }, company_id: { in: await getAccessibleCompanyIds(user) } }
-        : { company_id: user.companyId, ...pmScope.booking(user) },
+        : {
+            company_id: user.companyId,
+            ...pmScope.booking(user),
+            AND: [managerBookingScope(user)],
+          },
       orderBy: { id: 'desc' },
       include: BOOKING_DISPLAY_INCLUDE,
       // Newest 1,000: the list had no limit and grows forever.
@@ -200,7 +210,10 @@ export class BookingService {
     if (!booking) {
       throw new AppError(404, 'Booking not found');
     }
-    if (!BookingPolicy.canView(user, booking) || !(await pmMaySee(user, 'booking', id))) {
+    const allowed = isManagerOnly(user)
+      ? await managerMaySee(user, id)
+      : BookingPolicy.canView(user, booking) && (await pmMaySee(user, 'booking', id));
+    if (!allowed) {
       throw new AppError(403, 'Unauthorized to view this booking');
     }
     return booking;
@@ -788,6 +801,15 @@ export class BookingService {
    */
   static async initiateBooking(user: TokenPayload, dto: InitiateBookingInput) {
     assertBookingMoney(dto.agreed_price, dto.booking_amount);
+    if (isManagerOnly(user)) {
+      const associate = await bookingAssociate(user, dto.referred_by_code);
+      dto = {
+        ...dto,
+        referred_by: associate.name,
+        referred_by_code: associate.code,
+        assigned_employee_id: user.employeeId,
+      };
+    }
     const scopedDto = { ...dto, company_id: user.companyId };
 
     return await prisma.$transaction(async (tx) => {
@@ -923,6 +945,11 @@ export class BookingService {
     }
     if (!['DRAFT', 'MD_REJECTED'].includes(booking.form_status as string)) {
       throw new AppError(400, `Cannot resubmit a booking with form_status: ${booking.form_status}`);
+    }
+
+    if (isManagerOnly(user) && formData.referred_by_code !== undefined) {
+      const associate = await bookingAssociate(user, formData.referred_by_code);
+      formData = { ...formData, referred_by: associate.name, referred_by_code: associate.code };
     }
 
     const now = new Date();

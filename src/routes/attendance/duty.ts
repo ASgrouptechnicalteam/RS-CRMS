@@ -43,6 +43,7 @@ import {
   OFFICE_RADIUS_M,
   SITE_RADIUS_M,
 } from '../../services/checkinProof.service';
+import { tellCheckIn } from '../../services/attendanceNotice';
 
 const router = Router();
 const p = prisma;
@@ -1044,6 +1045,7 @@ router.post(
           review_status: flags.length ? 'PENDING' : 'AUTO_OK',
         },
       });
+      void tellCheckIn(log.id);
       if (info.duty) await creditCompOffIfEarned(employee.id, dateString);
       if (flags.length) {
         await tellApprover(

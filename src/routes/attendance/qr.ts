@@ -28,6 +28,7 @@ import { validateRequestBody } from '../../middleware/validate';
 import { getAccessibleCompanyIds } from '../../authz/dataScope';
 
 import { getLogoutBlockers } from '../../services/dayPlan.service';
+import { tellCheckIn, tellCheckOut, tellMissedCheckOut } from '../../services/attendanceNotice';
 
 const router = Router();
 
@@ -376,6 +377,7 @@ router.post(
       const offDayNote = today.offDay ? `Worked on ${today.label}` : null;
 
       // Concurrency Protection via Transaction
+      let closedOldDay: number | null = null;
       const result = await p.$transaction(
         async (tx: import('@prisma/client').Prisma.TransactionClient) => {
           const existingLogs = await tx.attendanceLog.findMany({
@@ -386,6 +388,7 @@ router.post(
 
           let activeCheckIn = existingLogs.find((l: any) => l.check_out_at === null);
           if (activeCheckIn && (await closeIfStaleOpenLog(tx, activeCheckIn, dateString))) {
+            closedOldDay = activeCheckIn.id;
             activeCheckIn = undefined;
           }
           if (activeCheckIn) return { alreadyStamped: true, log: activeCheckIn };
@@ -429,6 +432,10 @@ router.post(
         },
         { isolationLevel: 'Serializable' },
       );
+
+      // Sent in the background: the scan answers without waiting for them.
+      if (closedOldDay) void tellMissedCheckOut(closedOldDay);
+      if (!result.alreadyStamped && result.log) void tellCheckIn(result.log.id);
 
       if (!result.alreadyStamped) {
         if (offDayNote) {
@@ -577,6 +584,7 @@ router.post(
       const blockers = await getLogoutBlockers(scannedEmployee);
       if (blockers.blocked) return res.status(400).json({ error: blockers.message });
 
+      let closedOldDay: number | null = null;
       const result = await p.$transaction(
         async (tx: import('@prisma/client').Prisma.TransactionClient) => {
           // Find active check-in
@@ -591,6 +599,7 @@ router.post(
           // A log left open from an earlier day is not today's check-in --
           // close it at its own midnight rather than stretching it to now.
           if (await closeIfStaleOpenLog(tx, activeLog, dateString)) {
+            closedOldDay = activeLog.id;
             return { error: 'No check-in found for today. Please contact HR.' };
           }
 
@@ -612,7 +621,9 @@ router.post(
         { isolationLevel: 'Serializable' },
       );
 
+      if (closedOldDay) void tellMissedCheckOut(closedOldDay);
       if (result.error) return res.status(400).json({ error: result.error });
+      if (result.log) void tellCheckOut(result.log.id);
 
       return res.status(200).json({
         message: 'Logged out successfully',

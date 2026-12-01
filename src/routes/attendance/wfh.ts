@@ -26,6 +26,7 @@ import { dayInfo } from '../../services/workCalendar';
 
 import { getLogoutBlockers } from '../../services/dayPlan.service';
 import { checkOutState } from '../../services/wfhDay';
+import { tellCheckIn, tellCheckOut } from '../../services/attendanceNotice';
 
 const router = Router();
 const p = prisma;
@@ -373,6 +374,7 @@ router.post(
             (req.body.note ? `: ${req.body.note}` : ''),
         },
       });
+      void tellCheckIn(log.id);
       return res.status(200).json({
         message: `Checked in (${remoteDay.type === 'FIELD_WORK' ? 'field work' : 'work from home'}) as ${log.status}`,
         status: log.status,
@@ -465,6 +467,7 @@ router.post(
             : {}),
         },
       });
+      void tellCheckOut(updated.id);
       return res.status(200).json({
         message: 'Checked out',
         checkOutAt: updated.check_out_at,

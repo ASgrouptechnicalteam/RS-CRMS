@@ -7,6 +7,7 @@ import { prisma } from '../lib/prisma';
 import { calculateAttendanceStatus, getISTComponents, getISTMidnightInstant } from '../utils/time';
 import { dayInfo } from './workCalendar';
 import { getLogoutBlockers } from './dayPlan.service';
+import { tellCheckIn } from './attendanceNotice';
 
 const p = prisma;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -61,7 +62,7 @@ export async function markCheckInFromRequest(proposal: {
     select: { id: true },
   });
   // The same time rules as pressing "Check in" at that moment.
-  await p.attendanceLog.create({
+  const log = await p.attendanceLog.create({
     data: {
       employee_id: employee.id,
       check_in_at: proposal.created_at,
@@ -74,6 +75,7 @@ export async function markCheckInFromRequest(proposal: {
       notes: 'Work from home (checked in at the time the request was sent)',
     },
   });
+  void tellCheckIn(log.id, 'the time you sent your work-from-home request');
   return proposal.created_at;
 }
 

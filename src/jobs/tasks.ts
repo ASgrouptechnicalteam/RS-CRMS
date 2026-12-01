@@ -2,6 +2,7 @@ import { logger } from '../utils/logger';
 import { prisma } from '../lib/prisma';
 import { Prisma } from '@prisma/client';
 import { notifyEmployee } from '../utils/notifyEmployee';
+import { tellMissedCheckOut } from '../services/attendanceNotice';
 import { dayInfoMany, creditCompOffIfEarned, ATTENDANCE_CLAIM } from '../services/workCalendar';
 import { Roles } from '../shared';
 import { HOLD_UNTIL_DECIDED_MS } from '../services/booking.service';
@@ -324,6 +325,7 @@ export const dailyAttendanceRollupJob = async (referenceDate: Date = new Date())
             },
           }),
         ]);
+        await tellMissedCheckOut(log.id);
       }
 
       const { recipients } = await findRecipients(companyId);

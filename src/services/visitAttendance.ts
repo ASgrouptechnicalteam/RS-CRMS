@@ -2,6 +2,7 @@ import { prisma } from '../lib/prisma';
 import { logger } from '../utils/logger';
 import { dayInfo, openDutyRequestIfMissing, creditCompOffIfEarned } from './workCalendar';
 import { getISTComponents, getISTMidnightInstant } from '../utils/time';
+import { tellVisitAttendance } from './attendanceNotice';
 
 const p = prisma;
 
@@ -114,6 +115,7 @@ export async function markPresentFromVisit(visitId: number): Promise<string> {
         new_value: JSON.stringify({ date: dateString, visit: visit.booking_code }),
       },
     });
+    void tellVisitAttendance(log.id);
     if (day.offDay) {
       await openDutyRequestIfMissing(
         runner.id,

@@ -133,7 +133,7 @@ export async function remindCheckIn(d: Day) {
       id: s.id,
       title: 'You have not checked in yet',
       message:
-        'Scan the QR at the office (or check in from the app if you are working from home). Approved field work marks your attendance by itself. Check-ins after 11:00 are marked late.',
+        'Scan the QR at the office (or check in from the app if you are working from home). Approved field work marks your attendance by itself. Check-ins after 11:00 count as a half day.',
       link: '/my-attendance',
     })),
   );

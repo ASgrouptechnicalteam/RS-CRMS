@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { prisma } from '../lib/prisma';
-import { getISTComponents } from '../utils/time';
+import { getISTComponents, NO_LATE_MARK_FROM } from '../utils/time';
 import type { Prisma } from '@prisma/client';
 import { dayInfo, dayInfoMany } from './workCalendar';
 import { DAILY_ASSIGNMENT, uncalledAssigned } from './lead/masterLeads';
@@ -492,7 +492,8 @@ export async function listTeamPlans(
       if (mine.some((r) => r.type === 'LEAVE' && r.status === 'PENDING')) {
         return { kind: 'LEAVE_PENDING', label: 'Leave asked, not approved yet' };
       }
-      return timeNow >= '11:30'
+      // Past 11:00 an arrival is a half day (from 3 December), so by then they are shown as absent.
+      return timeNow >= (new Date() >= NO_LATE_MARK_FROM ? '11:01' : '11:30')
         ? { kind: 'ABSENT', label: 'Absent: not checked in' }
         : { kind: 'NOT_IN_YET', label: 'Not checked in yet' };
     }

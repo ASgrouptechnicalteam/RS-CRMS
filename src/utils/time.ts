@@ -138,6 +138,12 @@ export const getISTMonthRange = (
  */
 export const LATER_OFFICE_HOURS_FROM = new Date('2026-12-01T00:00:00+05:30');
 
+/**
+ * From 3 December 2026 there is no "late" mark: a check-in after the on-time line is a half day
+ * (owner, 2026-12-02). Earlier days keep their marks, so nothing already recorded changes.
+ */
+export const NO_LATE_MARK_FROM = new Date('2026-12-03T00:00:00+05:30');
+
 /** The morning times of that day, in minutes after IST midnight. */
 export const morningTimes = (day: Date) => {
   const later = day >= LATER_OFFICE_HOURS_FROM ? 30 : 0;
@@ -154,7 +160,8 @@ export const morningTimes = (day: Date) => {
 /**
  * Calculates Attendance Status according to RRH Business Rules (IST):
  * 1. FULL_TIME: <= 11:00 AM IST (10:30 before 1 December 2026) -> PRESENT; after that up to
- *    11:30 -> LATE or APPROVED_LATE;
+ *    11:30 -> APPROVED_LATE with an approved late-arrival request, else HALF_DAY from 3 December
+ *    2026 (LATE before that);
  *    11:31 AM - 1:59 PM -> HALF_DAY or APPROVED_HALF_DAY; >= 2:00 PM -> ABSENT
  *    (or APPROVED_HALF_DAY if an approved late/half-day proposal already
  *    covers the day — an approval shouldn't flip to ABSENT just because the
@@ -189,7 +196,10 @@ export const calculateAttendanceStatus = (
   }
 
   if (totalMinutes <= cutoff1130) {
-    return hasApprovedProposal ? AttendanceStatus.APPROVED_LATE : AttendanceStatus.LATE;
+    if (hasApprovedProposal) return AttendanceStatus.APPROVED_LATE;
+    // No late marks from 3 December: the same minutes are a half day.
+    if (checkInDate >= NO_LATE_MARK_FROM) return AttendanceStatus.HALF_DAY;
+    return AttendanceStatus.LATE;
   }
 
   const cutoff1400 = 14 * 60; // 2:00 PM IST — beyond this, a check-in no longer counts as a half-day

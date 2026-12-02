@@ -4,7 +4,7 @@
  */
 import { prisma } from '../lib/prisma';
 import { AttendanceStatusType } from '../shared';
-import { calculateAttendancePoints, morningTimes } from '../utils/time';
+import { calculateAttendancePoints, morningTimes, NO_LATE_MARK_FROM } from '../utils/time';
 import { PERFORMANCE_WEIGHTS } from './performance-metric';
 import { overdueInPeriod } from './taskOverdue';
 import { aboutDaysIn } from './counts/period';
@@ -247,7 +247,7 @@ export async function scoreEvents(employeeId: number, from: Date, to: Date): Pro
         title: 'Half Day Check-In Penalty',
         points: -1.0,
         type: 'PENALTY',
-        description: 'Check-in recorded after 11:30 AM',
+        description: `Check-in recorded after ${log.check_in_at >= NO_LATE_MARK_FROM ? '11:00' : '11:30'} AM`,
         timestamp: ts,
       });
     } else if (log.status === 'APPROVED_LATE') {

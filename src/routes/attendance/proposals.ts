@@ -11,7 +11,6 @@ import {
   getISTNextMonthStart,
   toHolidayDateKey,
 } from '../../utils/time';
-import { z } from 'zod';
 import { carryPlansForward } from '../../services/dayPlan.service';
 import { Roles, LateProposalSchema, LeaveProposalSchema, EmptyBodySchema } from '../../shared';
 import { validateRequestBody } from '../../middleware/validate';
@@ -691,15 +690,12 @@ router.get(
 );
 
 // POST /api/v1/attendance/proposals/:id/approve - Approve proposal (changes attendance status, e.g. LATE -> PRESENT)
-// Approving a leave asks: paid or unpaid (owner, 2026-11-21). Other requests send nothing.
-const ApproveSchema = z.object({ pay_type: z.enum(['PAID', 'UNPAID']).optional() });
-
+// A leave is only approved or not approved here; pay is worked out outside the CRM (2026-12-07).
 router.post(
   '/proposals/:id/approve',
   authenticateToken,
   // HR decides attendance requests (2026-10-18); MD / Admin can too.
   requireRole([Roles.HR_MANAGER, Roles.MD, Roles.ADMIN]),
-  validateRequestBody(ApproveSchema),
   async (req: AuthenticatedRequest, res: Response) => {
     try {
       const id = parseInt(req.params.id, 10);
@@ -726,17 +722,12 @@ router.post(
       // approvers) at the same moment used to both pass the check above and
       // both run the side effects -- two attendance rows for one field-work
       // day (production, 30 Oct).
-      const payType: 'PAID' | 'UNPAID' | null = req.body.pay_type || null;
-      if (proposal.type === 'LEAVE' && !payType) {
-        return res.status(400).json({ error: 'Choose paid or unpaid leave.' });
-      }
       const claimed = await p.attendanceProposal.updateMany({
         where: { id, status: 'PENDING' },
         data: {
           status: 'APPROVED',
           reviewed_by: req.user!.employeeId,
           reviewed_at: new Date(),
-          ...(proposal.type === 'LEAVE' ? { pay_type: payType } : {}),
         },
       });
       if (claimed.count === 0) {
@@ -758,7 +749,6 @@ router.post(
             status: 'APPROVED',
             reviewed_by: req.user!.employeeId,
             reviewed_at: new Date(),
-            pay_type: payType,
           },
         });
         leaveDays += siblings.count;
@@ -955,8 +945,8 @@ router.post(
       // check-in are already handled by the nightly attendance rollup.
 
       notifyEmployee(proposal.employee_id, {
-        title: 'Proposal Rejected',
-        message: `Your ${proposalLabel(proposal.type)} request for ${new Date(proposal.target_date).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })}${leaveDays > 1 ? ` (${leaveDays} days)` : ''} has been rejected.`,
+        title: proposal.type === 'LEAVE' ? 'Leave not approved' : 'Proposal Rejected',
+        message: `Your ${proposalLabel(proposal.type)} request for ${new Date(proposal.target_date).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })}${leaveDays > 1 ? ` (${leaveDays} days)` : ''} has ${proposal.type === 'LEAVE' ? 'not been approved' : 'been rejected'}.`,
         type: 'SYSTEM',
         link: '/requests',
       });

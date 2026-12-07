@@ -945,8 +945,8 @@ router.post(
       // check-in are already handled by the nightly attendance rollup.
 
       notifyEmployee(proposal.employee_id, {
-        title: proposal.type === 'LEAVE' ? 'Leave not approved' : 'Proposal Rejected',
-        message: `Your ${proposalLabel(proposal.type)} request for ${new Date(proposal.target_date).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })}${leaveDays > 1 ? ` (${leaveDays} days)` : ''} has ${proposal.type === 'LEAVE' ? 'not been approved' : 'been rejected'}.`,
+        title: 'Proposal Rejected',
+        message: `Your ${proposalLabel(proposal.type)} request for ${new Date(proposal.target_date).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })}${leaveDays > 1 ? ` (${leaveDays} days)` : ''} has been rejected.`,
         type: 'SYSTEM',
         link: '/requests',
       });

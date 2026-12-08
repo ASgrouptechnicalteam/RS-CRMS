@@ -1090,6 +1090,11 @@ async function personalReport(ctx: Ctx): Promise<Partial<ReportDoc>> {
       },
       select: { created_at: true },
     });
+    const toContacts = await p.contactCall.findMany({
+      where: { employee_id: me.id, called_at: { gte: ctx.range.start, lt: ctx.range.end } },
+      select: { called_at: true },
+    });
+    calls.push(...toContacts.map((c) => ({ created_at: c.called_at })));
     const perDay = new Map<string, number>();
     for (const c of calls)
       perDay.set(istDate(c.created_at), (perDay.get(istDate(c.created_at)) || 0) + 1);
@@ -1693,7 +1698,7 @@ async function financeReport(ctx: Ctx): Promise<Partial<ReportDoc>> {
           { key: 'amount', label: 'Amount', format: 'money' },
         ],
         rows: ages.map((a) => ({ bucket: a.bucket, amount: Number(a.amount || 0) })),
-        empty: 'Nothing outstanding.',
+        empty: 'No instalment dates are recorded.',
       },
       {
         key: 'confirmed_paid',

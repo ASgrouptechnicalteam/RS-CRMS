@@ -1,5 +1,6 @@
 import { pmScope } from '../authz/pmScope';
 import { managerBookingScope } from '../services/managerBookings';
+import { BookingPolicy } from '../policies/booking.policy';
 import { Router, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
@@ -67,13 +68,12 @@ router.get('/', authenticateToken, async (req: AuthenticatedRequest, res: Respon
         : [],
       canBookings
         ? prisma.booking.findMany({
-            // Same visibility as the bookings list: the whole company
-            // (narrowed for a PM when the switch is on).
+            // Same visibility as the bookings list.
             where: {
               company_id: user.companyId,
               booking_code: { contains: q },
               ...pmScope.booking(user),
-              AND: [managerBookingScope(user)],
+              AND: [managerBookingScope(user), BookingPolicy.listScope(user)],
             },
             take: 5,
             select: {

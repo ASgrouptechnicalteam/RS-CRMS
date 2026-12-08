@@ -54,7 +54,7 @@ export async function budgetReminderJob(now: Date = new Date()) {
         await notifyEmployee(
           people.map((x) => x.id),
           {
-            type: 'SYSTEM',
+            type: 'BUDGET_APPROVAL',
             title: `Budget for ${month} not approved`,
             message: b
               ? `The budget for ${month} is ${b.status.toLowerCase()}.`

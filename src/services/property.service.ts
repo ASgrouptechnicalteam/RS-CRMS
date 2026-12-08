@@ -253,7 +253,8 @@ export class PropertyService {
             select: { interested_leads: true },
           },
         },
-        orderBy: { created_at: 'desc' },
+        // id breaks ties, so batches never repeat or skip a property.
+        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       }),
       p.property.count({ where: whereCondition }),
     ]);

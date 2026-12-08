@@ -556,7 +556,7 @@ router.post(
         await notifyEmployee(
           mds.map((m) => m.id),
           {
-            type: 'SYSTEM',
+            type: 'BUDGET_APPROVAL',
             title: `Budget for ${req.body.month} to approve`,
             message: `The accountant submitted ₹${money(total).toLocaleString('en-IN')} for ${req.body.month}.`,
             link: '/petty-cash',

@@ -25,7 +25,7 @@ export type CpStep =
 export function stepOf(status: string, crmStatus?: string | null, visited?: boolean): CpStep {
   if (status === 'DROPPED' || status === 'NOT_INTERESTED') return 'CLOSED';
   if (crmStatus === 'BOOKED' || crmStatus === 'BOOKING_INITIATED') return 'BOOKED';
-  if (crmStatus === 'NEGOTIATION') return 'PRICE_TALK';
+  if (crmStatus === 'NEGOTIATION' || crmStatus === 'RE_MATCHING') return 'PRICE_TALK';
   if (crmStatus === 'DROPPED') return 'CLOSED';
   if (status === 'VISIT_BOOKED') return visited ? 'PRICE_TALK' : 'SITE_VISIT';
   if (status === 'INTERESTED') return 'NEED_KNOWN';

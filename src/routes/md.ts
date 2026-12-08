@@ -25,6 +25,8 @@ import { OPEN_TASK_STATUSES } from '../services/taskOverdue';
 import { dayInfoMany, TEAM_REQUEST_TYPES } from '../services/workCalendar';
 import { listTeamPlans } from '../services/dayPlan.service';
 import { bookerOf, visitBookedBy } from '../services/counts/metrics';
+import { keptFor } from '../utils/cache';
+import { contactCallsWhere, splitContactCalls } from '../services/contactCalls';
 
 const router = Router();
 
@@ -377,6 +379,19 @@ const dayOfPeople =
         for (const h of history)
           if (!firstCallBy.has(h.lead_id)) firstCallBy.set(h.lead_id, h.actor_id);
       }
+      // Calls to their own contacts count the same as lead calls (owner, 2026-12-08).
+      const contactCallers = await p.contactCall.groupBy({
+        by: ['employee_id'],
+        where: contactCallsWhere({ in: ids }, inDay.gte, inDay.lt),
+      });
+      const contactCalls = new Map(
+        await Promise.all(
+          contactCallers.map(
+            async (c) =>
+              [c.employee_id, await splitContactCalls(c.employee_id, inDay.gte, inDay.lt)] as const,
+          ),
+        ),
+      );
       // Leads whose very first call was today, by this person.
       const firstCallsToday = (empId: number) => {
         const todays = new Set(
@@ -447,7 +462,9 @@ const dayOfPeople =
         const att = attendance.find((a) => a.employee_id === e.id);
         const fl = firstLast.find((f) => f.actor_id === e.id);
         const report = reports.find((r) => r.employee_id === e.id);
-        const calls = count(e.id, ['CALL_LOGGED']);
+        const toContacts = contactCalls.get(e.id);
+        const calls = count(e.id, ['CALL_LOGGED']) + (toContacts?.total || 0);
+        const newCalls = firstCallsToday(e.id) + (toContacts?.fresh || 0);
         const leads = leadsWorked.filter((l) => l.actor_id === e.id).length;
         const workActions = byType
           .filter(
@@ -528,6 +545,7 @@ const dayOfPeople =
           crmActions.length > 0 ||
           drafts.submitted + drafts.in_progress + drafts.ready_in_crm > 0 ||
           workActions > 0 ||
+          !!toContacts ||
           tasks > 0 ||
           visits > 0 ||
           workLog.length > 0 ||
@@ -673,8 +691,8 @@ const dayOfPeople =
             };
           })(),
           calls_logged: calls,
-          calls_new: firstCallsToday(e.id),
-          calls_followup: calls - firstCallsToday(e.id),
+          calls_new: newCalls,
+          calls_followup: calls - newCalls,
           visits_booked: count(e.id, ['SITE_VISIT_REQUESTED', 'SITE_VISIT_BOOKED']),
           visits_scheduled: countBooked(visitsScheduled, e.id),
           visits_done_for_leads: countBooked(visitsDoneForLeads, e.id),
@@ -1186,7 +1204,8 @@ router.get(
     try {
       const { mdOverview } = await import('../services/mdOverview');
       const period = typeof req.query.period === 'string' ? req.query.period : 'today';
-      return res.status(200).json(await mdOverview(req.user!, period));
+      const key = `dash:md-overview:${req.user!.employeeId}:${period}`;
+      return res.status(200).json(await keptFor(60, key, () => mdOverview(req.user!, period)));
     } catch (error) {
       logger.error('MD overview error:', error);
       return res.status(500).json({ error: 'Failed to load the overview' });

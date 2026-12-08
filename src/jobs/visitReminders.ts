@@ -71,6 +71,24 @@ export const siteVisitReconfirmReminderJob = async () => {
         });
       }
 
+      // The person the manager sent to run it (not one who has still to accept it).
+      const runner = visit.assigned_agent_id;
+      if (
+        runner &&
+        runner !== visit.project_manager_id &&
+        runner !== visit.telecaller_id &&
+        visit.status !== 'PENDING_ACCEPTANCE'
+      ) {
+        await prisma.notification.create({
+          data: {
+            employee_id: runner,
+            type: 'SYSTEM_ALERT',
+            title: 'Upcoming Visit Reminder',
+            message: `You will run site visit ${visit.booking_code} tomorrow.`,
+          },
+        });
+      }
+
       // Optionally notify the PM as well if one is assigned
       if (visit.project_manager_id) {
         await prisma.notification.create({

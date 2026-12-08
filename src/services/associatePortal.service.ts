@@ -27,6 +27,7 @@ const STAGE_LABEL: Record<string, string> = {
   DEMO_COMPLETED: 'Meeting done',
   SITE_VISIT_SCHEDULED: 'Site visit planned',
   SITE_VISIT_COMPLETED: 'Site visit done',
+  RE_MATCHING: 'Looking at other options',
   NEGOTIATION: 'In discussion',
   BOOKING_INITIATED: 'Booking in progress',
   BOOKED: 'Booked',

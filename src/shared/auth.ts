@@ -439,6 +439,8 @@ export const RolePermissionsMatrix: Record<RoleName, string[]> = {
     Permissions.LEADS_CREATE,
     Permissions.LEADS_READ,
     Permissions.LEADS_UPDATE,
+    // Telecallers upload their own lists (owner, 2026-12-07).
+    Permissions.LEADS_BULK_UPLOAD,
     Permissions.LEADS_WHATSAPP_PROPOSAL,
     Permissions.CUSTOMERS_READ,
     Permissions.CUSTOMERS_UPDATE,

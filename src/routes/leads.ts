@@ -48,6 +48,7 @@ import {
 import { getISTComponents } from '../utils/time';
 
 import { mdList } from '../services/mdGlance';
+import { keptFor } from '../utils/cache';
 
 const router = Router();
 
@@ -345,7 +346,11 @@ router.get(
     try {
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
       const employeeId = Number(req.query.employee_id) || undefined;
-      return res.status(200).json(await getPipelineHealth(req.user!, { status, employeeId }));
+      const key = `dash:pipeline:${req.user!.employeeId}:${status || ''}:${employeeId || ''}`;
+      const health = await keptFor(60, key, () =>
+        getPipelineHealth(req.user!, { status, employeeId }),
+      );
+      return res.status(200).json(health);
     } catch (error: any) {
       return handleServiceError(error, res);
     }
@@ -773,6 +778,7 @@ router.patch(
         demo_scheduled_at,
         demo_handler_id,
         qualification,
+        next_call_at,
       } = req.body;
 
       const updated = await LeadService.updateLeadStatus(req.user!, leadId, status, notes, {
@@ -781,6 +787,7 @@ router.patch(
         demo_scheduled_at,
         demo_handler_id,
         qualification,
+        next_call_at,
       });
 
       return res.status(200).json({

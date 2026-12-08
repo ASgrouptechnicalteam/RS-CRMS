@@ -7,6 +7,8 @@ import { Permissions } from '../shared';
 import { can } from '../authz/authorization';
 import { SiteVisitPolicy } from '../policies/siteVisit.policy';
 import { buildSiteVisitScope, getAccessibleCompanyIds } from '../authz/dataScope';
+import { VisitNextStepSchema, VisitStage } from '../shared/siteVisit';
+import { stepsAfterVisit, reMatchNote } from '../services/siteVisit/afterVisit';
 import { Roles } from '../shared';
 import { processImageBuffer, getStorageService } from '../services/storage.service';
 import {
@@ -41,6 +43,7 @@ router.get(
         status: status as string,
         leadId: leadId as string,
         escalated: escalated === 'true',
+        since: req.query.since === 'all' ? ('all' as const) : undefined,
       };
 
       const visits = await SiteVisitService.listVisits(req.user!, filters);
@@ -250,6 +253,7 @@ const WalkInSchema = z
     other_project: z.string().trim().min(2).max(120).optional(),
     visit_date: z.string().min(1),
     rating: z.string().min(1),
+    next_step: VisitNextStepSchema,
     feedback_notes: z.string().trim().max(1000),
   })
   .refine((v) => v.lead_id || (v.customer_name && v.phone), {
@@ -333,6 +337,7 @@ router.post(
 const DirectOutcomeSchema = z.object({
   visited: z.boolean(),
   rating: z.string().optional(),
+  next_step: VisitNextStepSchema,
   feedback_notes: z.string().trim().max(1000).optional(),
 });
 // POST /api/v1/site-visits/:id/direct-outcome { visited, rating?, feedback_notes? }
@@ -701,7 +706,7 @@ router.post(
       const visitId = parseInt(req.params.id, 10);
       if (isNaN(visitId))
         return next({ name: 'AppError', statusCode: 400, message: 'Invalid ID format' });
-      const { outcomes, feedback_notes, proof_photo_url, rating } = req.body;
+      const { outcomes, feedback_notes, proof_photo_url, rating, next_step } = req.body;
       // The photo is uploaded separately (POST /:id/proof-photo); a URL typed into
       // the request is ignored.
       void proof_photo_url;
@@ -712,6 +717,7 @@ router.post(
         feedback_notes,
         undefined,
         rating,
+        next_step,
       );
 
       // §1: SITE_VISIT_COMPLETED → NEGOTIATION (any INTERESTED) or DROPPED
@@ -730,7 +736,7 @@ router.post(
       // initiated on the actor's own authority, so the permission check is
       // explicitly skipped for just this call (see updateLeadStatus's opts
       // doc comment).
-      const outcomeBranch = (visit as any)._outcomeBranch as 'NEGOTIATE' | 'DROP' | undefined;
+      const stage = (visit as any)._stage as VisitStage | undefined;
       // Surfaced to the caller when the auto-advance can't complete (e.g. no
       // property outcome was recorded, so there's nothing to base an
       // Opportunity's expected_value on) — this used to be silently
@@ -740,7 +746,7 @@ router.post(
       // Other visits of this lead still to happen: the lead moves on when the
       // last one is completed (the workflow needs every live visit completed),
       // so this is not a failure and must not look like one.
-      const openSiblingVisits = outcomeBranch
+      const openSiblingVisits = stage
         ? await prisma.siteVisitBooking.count({
             where: {
               lead_id: visit.lead_id,
@@ -749,65 +755,47 @@ router.post(
             },
           })
         : 0;
-      if (outcomeBranch && openSiblingVisits > 0) {
+      if (stage && openSiblingVisits > 0) {
         cascadeNote = `Visit recorded. This lead has ${openSiblingVisits} more site visit(s) to complete; it moves on after the last one.`;
-      } else if (outcomeBranch) {
+      } else if (stage) {
         try {
-          // A lead whose visit was booked before booking moved it on is still
-          // "Qualified": take it to "Site visit scheduled" first, as the workflow requires.
           const leadNow = await prisma.lead.findUnique({
             where: { id: visit.lead_id },
             select: { status: true },
           });
-          if (leadNow && ['NEW', 'ASSIGNED', 'CONTACTED'].includes(leadNow.status)) {
+          const steps = stepsAfterVisit(leadNow?.status || '', stage, !!next_step);
+          if (!steps) {
             // Not a failure: the customer has to be qualified before they move on.
-            return res.status(200).json({
-              message: `Site visit ${visit.booking_code} completed! Outcomes recorded.`,
-              visit,
-              cascadeNote:
-                'Visit recorded. The lead is still at an early stage, so it was not moved: qualify it to carry on.',
-            });
+            cascadeNote = ['NEW', 'ASSIGNED', 'CONTACTED'].includes(leadNow?.status || '')
+              ? 'Visit recorded. The lead is still at an early stage, so it was not moved: qualify it to carry on.'
+              : 'Visit recorded. The lead was not moved from its current stage.';
           }
-          if (leadNow && ['QUALIFIED', 'DEMO_COMPLETED'].includes(leadNow.status)) {
+          for (const step of steps || []) {
             await LeadService.updateLeadStatus(
               req.user!,
               visit.lead_id,
-              'SITE_VISIT_SCHEDULED',
-              undefined,
-              undefined,
+              step,
+              step === 'DROPPED'
+                ? 'Auto-dropped after the site visit: the customer is not interested.'
+                : step === 'NEGOTIATION'
+                  ? 'Auto-advanced to Negotiation after the completed site visit.'
+                  : step === 'RE_MATCHING'
+                    ? reMatchNote(next_step, feedback_notes)
+                    : undefined,
+              // Any -> DROPPED requires a non-empty exit_reason (lead.workflow.ts
+              // §1 row 10). Taken from what the customer said (budget, location,
+              // ...), or OTHER with that text -- never a reason nobody gave.
+              step === 'DROPPED' ? (visit as any)._dropReason : undefined,
               { skipPermissionCheck: true },
             );
           }
-          await LeadService.updateLeadStatus(
-            req.user!,
-            visit.lead_id,
-            'SITE_VISIT_COMPLETED',
-            undefined,
-            undefined,
-            { skipPermissionCheck: true },
-          );
-          await LeadService.updateLeadStatus(
-            req.user!,
-            visit.lead_id,
-            outcomeBranch === 'DROP' ? 'DROPPED' : 'NEGOTIATION',
-            outcomeBranch === 'DROP'
-              ? 'Auto-dropped: every property outcome from the completed site visit was Not Interested.'
-              : 'Auto-advanced to Negotiation: the completed site visit had at least one Interested property outcome.',
-            // Any -> DROPPED requires a non-empty exit_reason (lead.workflow.ts
-            // §1 row 10). Taken from what the customer said (budget, location,
-            // ...), or OTHER with that text -- never a reason nobody gave.
-            outcomeBranch === 'DROP' ? (visit as any)._dropReason : undefined,
-            { skipPermissionCheck: true },
-          );
         } catch (cascadeError: any) {
           logger.error(
             `[site-visits/complete] Lead ${visit.lead_id} cascade failed after visit ${visit.booking_code} completed:`,
             cascadeError,
           );
           cascadeNote =
-            outcomeBranch === 'DROP'
-              ? 'Visit recorded, but the lead could not be auto-dropped — you can move it manually from the lead detail page.'
-              : "Visit recorded, but couldn't auto-advance to Negotiation (usually because no property was marked Interested). Attach a property outcome, or move the lead forward manually.";
+            'Visit recorded, but the lead could not be moved on automatically. Move it from the lead page.';
         }
       }
 

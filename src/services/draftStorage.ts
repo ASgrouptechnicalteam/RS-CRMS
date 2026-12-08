@@ -4,11 +4,11 @@ import os from 'os';
 import path from 'path';
 import { PassThrough, Readable, Writable } from 'stream';
 import multer from 'multer';
-import * as ftp from 'basic-ftp';
 import SftpClient = require('ssh2-sftp-client');
 import sharp from 'sharp';
 import { UPLOAD_DIR } from './storage.service';
 import { logger } from '../utils/logger';
+import { connectFtp, ftpSlots, DENY_ALL } from '../utils/ftpConnect';
 
 // The server has 512 MB. Re-saving a big photo needs far more memory than its file size, so the image
 // processor keeps a small cache and works on one photo at a time (the files are still uploaded in parallel).
@@ -55,40 +55,72 @@ export interface DraftFileStore {
 const randomName = (storedName: string) =>
   `${crypto.randomUUID()}${path.extname(storedName).toLowerCase() || '.bin'}`;
 
-/** Pipes `fill(pass)` into `out` without ending `out` (the zip writes several files). */
-async function relay(out: Writable, fill: (pass: PassThrough) => Promise<void>) {
+/** No bytes taken for this long: the viewer is not really there. */
+const STALL_MS = 60_000;
+
+/** Aborts when `out` closes, i.e. the viewer left before we finished. */
+function watchViewer(out: Writable) {
+  const left = new AbortController();
+  const leave = () => left.abort();
+  if (out.destroyed) leave();
+  else out.once('close', leave);
+  return { signal: left.signal, stop: () => out.off('close', leave) };
+}
+
+/**
+ * Pipes `fill(pass)` into `out` without ending `out` (the zip writes several files).
+ * Rejects as soon as the viewer leaves or stops taking the file, so the caller
+ * can close its storage connection instead of waiting for ever.
+ */
+async function relay(
+  out: Writable,
+  signal: AbortSignal,
+  fill: (pass: PassThrough) => Promise<void>,
+) {
+  if (signal.aborted) throw new Error('Viewer left');
   const pass = new PassThrough();
   const done = new Promise<void>((resolve, reject) => {
     pass.on('end', resolve);
     pass.on('error', reject);
   });
+  done.catch(() => undefined);
+
+  let timer: NodeJS.Timeout | undefined;
+  let fail: (err: Error) => void = () => undefined;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    fail = reject;
+  });
+  const leave = () => fail(new Error('Viewer left'));
+  signal.addEventListener('abort', leave, { once: true });
+  const alive = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fail(new Error('Download stalled')), STALL_MS);
+  };
   pass.pipe(out, { end: false });
+  pass.on('data', alive);
+  alive();
+
   try {
-    await fill(pass);
+    const whole = async () => {
+      await fill(pass);
+      if (!pass.writableEnded) pass.end();
+      await done;
+    };
+    await Promise.race([whole(), stopped]);
+  } catch (err) {
+    pass.unpipe(out);
+    pass.destroy();
+    throw err;
   } finally {
-    if (!pass.writableEnded) pass.end();
+    clearTimeout(timer);
+    signal.removeEventListener('abort', leave);
   }
-  await done;
 }
 
 // ── FTP (Hostinger) ─────────────────────────────────────────────
 
-async function ftpClient() {
-  const client = new ftp.Client(60_000);
-  client.ftp.verbose = false;
-  await client.access({
-    host: process.env.FTP_HOST,
-    user: process.env.FTP_USERNAME,
-    password: process.env.FTP_PASSWORD,
-    port: parseInt(process.env.FTP_PORT || '21', 10),
-    secure: false,
-  });
-  return client;
-}
-
 // The folder sits under the FTP base path, which is usually inside the web
 // root; a deny-all .htaccess keeps the web server from handing files out.
-const DENY_ALL = 'Require all denied\nDeny from all\nOptions -Indexes\n';
 
 class FtpDraftStore implements DraftFileStore {
   constructor(private readonly subdir: string) {}
@@ -99,7 +131,7 @@ class FtpDraftStore implements DraftFileStore {
   }
   async put(source: Buffer | string, storedName: string) {
     const name = randomName(storedName);
-    const client = await ftpClient();
+    const client = await connectFtp(ftpSlots.listingWrites, 60_000);
     try {
       await client.ensureDir(path.posix.join(process.env.FTP_REMOTE_BASE_PATH || '', this.subdir));
       const list = await client.list().catch(() => []);
@@ -116,17 +148,22 @@ class FtpDraftStore implements DraftFileStore {
     }
   }
   async pipeTo(storagePath: string, out: Writable, start = 0) {
-    const client = await ftpClient();
+    const viewer = watchViewer(out);
     try {
-      await relay(out, (pass) =>
-        client.downloadTo(pass, this.remote(storagePath), start).then(() => undefined),
-      );
+      const client = await connectFtp(ftpSlots.listingReads, 60_000, viewer.signal);
+      try {
+        await relay(out, viewer.signal, (pass) =>
+          client.downloadTo(pass, this.remote(storagePath), start).then(() => undefined),
+        );
+      } finally {
+        client.close();
+      }
     } finally {
-      client.close();
+      viewer.stop();
     }
   }
   async delete(storagePath: string) {
-    const client = await ftpClient();
+    const client = await connectFtp(ftpSlots.listingWrites, 60_000);
     try {
       await client.remove(this.remote(storagePath));
     } finally {
@@ -174,10 +211,12 @@ class SftpDraftStore implements DraftFileStore {
     }
   }
   async pipeTo(storagePath: string, out: Writable, start = 0) {
+    const viewer = watchViewer(out);
     const client = await sftpClient();
     try {
       await relay(
         out,
+        viewer.signal,
         (pass) =>
           new Promise<void>((resolve, reject) => {
             const rs = client.createReadStream(this.remote(storagePath), { start }) as Readable;
@@ -187,6 +226,7 @@ class SftpDraftStore implements DraftFileStore {
           }),
       );
     } finally {
+      viewer.stop();
       await client.end();
     }
   }
@@ -220,16 +260,24 @@ class LocalDraftStore implements DraftFileStore {
     return `/uploads/${LOCAL_SUBDIR}/${name}`;
   }
   async pipeTo(storagePath: string, out: Writable, start = 0) {
-    await relay(
-      out,
-      (pass) =>
-        new Promise<void>((resolve, reject) => {
-          const rs = fs.createReadStream(this.abs(storagePath), { start });
-          rs.on('error', reject);
-          rs.on('end', resolve);
-          rs.pipe(pass, { end: false });
-        }),
-    );
+    const viewer = watchViewer(out);
+    let rs: fs.ReadStream | undefined;
+    try {
+      await relay(
+        out,
+        viewer.signal,
+        (pass) =>
+          new Promise<void>((resolve, reject) => {
+            rs = fs.createReadStream(this.abs(storagePath), { start });
+            rs.on('error', reject);
+            rs.on('end', resolve);
+            rs.pipe(pass, { end: false });
+          }),
+      );
+    } finally {
+      rs?.destroy();
+      viewer.stop();
+    }
   }
   async delete(storagePath: string) {
     await fs.promises.unlink(this.abs(storagePath)).catch(() => undefined);
@@ -325,7 +373,7 @@ export const removeTemp = (filePath?: string) => {
 };
 
 export interface PreparedDraftFile {
-  /** a buffer, or the temp file path for a video */
+  /** a buffer, or the temp file path when the file is stored as sent */
   source: Buffer | string;
   storedName: string;
   mime: string;
@@ -370,17 +418,16 @@ export async function prepareDraftFile(
 
   if (spec.cls === 'image') {
     if (size > PHOTO_MAX_BYTES) throw bad(`A photo can be up to ${mb(PHOTO_MAX_BYTES)}.`);
-    const original = await fs.promises.readFile(filePath);
     if (ext === '.gif') {
       // Kept as sent (may be animated); check it really is a GIF.
-      if (original.subarray(0, 3).toString('latin1') !== 'GIF') {
+      if ((await readHead(filePath, 3)).toString('latin1') !== 'GIF') {
         throw bad('That file is not a valid image.');
       }
       return {
-        source: original,
+        source: filePath,
         storedName: `${base}.gif`,
         mime: 'image/gif',
-        size: original.length,
+        size,
         kind: 'PHOTO',
       };
     }
@@ -388,7 +435,7 @@ export async function prepareDraftFile(
       // Any quality: only re-encoded as high-quality WebP (up to 4096 px, q90,
       // turned upright by the phone's orientation tag).
       const processed = await onePhotoAtATime(() =>
-        sharp(original, { limitInputPixels: 400_000_000 })
+        sharp(filePath, { limitInputPixels: 400_000_000 })
           .rotate()
           .resize({ width: 4096, height: 4096, fit: 'inside', withoutEnlargement: true })
           .webp({ quality: 90 })
@@ -420,10 +467,10 @@ export async function prepareDraftFile(
       ) {
         logger.warn(`[Listings] kept ${ext} photo as sent (not decodable here)`, err);
         return {
-          source: original,
+          source: filePath,
           storedName: `${base}${ext}`,
           mime: spec.mime,
-          size: original.length,
+          size,
           kind: 'PHOTO',
         };
       }
@@ -490,11 +537,16 @@ export async function streamZip(
   const write = (b: Buffer) =>
     new Promise<void>((resolve) => {
       offset += b.length;
-      if (out.write(b)) resolve();
-      else out.once('drain', resolve);
+      if (out.destroyed || out.write(b)) return resolve();
+      const go = () => {
+        out.off('drain', go).off('close', go);
+        resolve();
+      };
+      out.on('drain', go).on('close', go);
     });
   const used = new Set<string>();
   for (const f of files) {
+    if (out.destroyed) return;
     let name = f.name.replace(/[\\/:*?"<>|]+/g, '_') || 'file';
     for (let i = 2; used.has(name.toLowerCase()); i++) {
       const ext = path.extname(f.name);
@@ -522,10 +574,14 @@ export async function streamZip(
         else out.once('drain', () => cb());
       },
     });
+    const leave = () => counter.destroy();
+    out.once('close', leave);
     try {
       await store.pipeTo(f.storagePath, counter);
     } catch (err) {
-      logger.error(`[Listings] zip: could not read ${f.name}`, err);
+      if (!out.destroyed) logger.error(`[Listings] zip: could not read ${f.name}`, err);
+    } finally {
+      out.off('close', leave);
     }
     const desc = Buffer.alloc(16);
     desc.writeUInt32LE(0x08074b50, 0);

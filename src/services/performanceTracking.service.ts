@@ -55,6 +55,7 @@ export class PerformanceTrackingService {
           'DEMO_COMPLETED',
           'SITE_VISIT_SCHEDULED',
           'SITE_VISIT_COMPLETED',
+          'RE_MATCHING',
           'NEGOTIATION',
           'BOOKING_INITIATED',
           'BOOKED',

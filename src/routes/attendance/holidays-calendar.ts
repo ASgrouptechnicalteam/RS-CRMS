@@ -137,7 +137,9 @@ router.get('/calendar', authenticateToken, async (req: AuthenticatedRequest, res
     const proposals = await p.attendanceProposal.findMany({
       where: {
         employee_id: targetEmployeeId,
-        type: { in: ['LATE_CHECKIN', 'LEAVE', 'DUTY_DAY', 'SWAP_OFF', 'COMP_OFF'] },
+        type: {
+          in: ['LEAVE', 'DUTY_DAY', 'SWAP_OFF', 'COMP_OFF', 'WORK_FROM_HOME', 'FIELD_WORK'],
+        },
         status: 'APPROVED',
         target_date: { gte: startDate, lt: endDate },
       },
@@ -205,8 +207,8 @@ router.get('/calendar', authenticateToken, async (req: AuthenticatedRequest, res
             calendarMap[dayStr].status = 'LEAVE';
             calendarMap[dayStr].isLeave = true;
           }
-        } else if (p.type === 'LATE_CHECKIN') {
-          calendarMap[dayStr].hasApprovedLateProposal = true;
+        } else if (p.type === 'WORK_FROM_HOME' || p.type === 'FIELD_WORK') {
+          calendarMap[dayStr].remoteType = p.type;
         } else if (p.type === 'SWAP_OFF' || p.type === 'COMP_OFF') {
           calendarMap[dayStr].status = 'HOLIDAY';
           calendarMap[dayStr].holidayName =
@@ -226,11 +228,8 @@ router.get('/calendar', authenticateToken, async (req: AuthenticatedRequest, res
       const ld = new Date(l.check_in_at);
       const { dateString } = getISTComponents(ld);
       if (calendarMap[dateString]) {
-        // If it was already marked as LEAVE from a proposal, we might still want to attach the log
+        // The record's own mark is shown: it is the one the score uses.
         let adjustedStatus = l.status;
-        if (calendarMap[dateString].hasApprovedLateProposal) {
-          adjustedStatus = 'PRESENT';
-        }
 
         // If there's an actual punch, and they were on leave, maybe keep it as LEAVE or let the punch override?
         // Usually if they punch in, the punch status overrides. But let's check if it's LEAVE.
@@ -258,9 +257,15 @@ router.get('/calendar', authenticateToken, async (req: AuthenticatedRequest, res
         calendarMap[dateString].log = l;
         calendarMap[dateString].status = adjustedStatus;
 
-        if (adjustedStatus === 'LATE') totalLates++;
-        if (adjustedStatus === 'HALF_DAY') totalHalfDays++;
+        // Counted from the record: approved half-day leave is not a penalty.
+        if (l.status === 'LATE') totalLates++;
+        if (l.status === 'HALF_DAY') totalHalfDays++;
       }
+    }
+
+    // Approved work from home or field work with no check-in is not an absence.
+    for (const day of Object.values<any>(calendarMap)) {
+      if (day.remoteType && !day.log && day.status === 'ABSENT') day.status = 'NO_CHECK_IN';
     }
 
     const penaltyAbsents = Math.floor(totalLates / 3) + Math.floor(totalHalfDays / 2);

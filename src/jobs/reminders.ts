@@ -273,6 +273,46 @@ export async function remindVisitsToday(d: Day) {
   );
 }
 
+/** Yesterday's visits with no result recorded: the person going and the booker are asked to close them. */
+export async function remindVisitsNotRecorded(d: Day) {
+  const visits = await p.siteVisitBooking.findMany({
+    where: {
+      scheduled_date: { gte: new Date(d.start.getTime() - DAY_MS), lt: d.start },
+      status: {
+        in: ['ACCEPTED', 'PENDING_CUSTOMER_RECONFIRMATION', 'CONFIRMED', 'ACTIVE', 'ON_HOLD'],
+      },
+    },
+    select: {
+      telecaller_id: true,
+      assigned_agent_id: true,
+      project_manager_id: true,
+      lead: { select: { customer_name: true } },
+    },
+    orderBy: { scheduled_date: 'asc' },
+  });
+  const by = new Map<number, string[]>();
+  for (const v of visits) {
+    const people = new Set(
+      [v.telecaller_id, v.assigned_agent_id ?? v.project_manager_id].filter(
+        (x): x is number => !!x,
+      ),
+    );
+    for (const id of people) {
+      by.set(id, [...(by.get(id) || []), v.lead?.customer_name || 'Customer']);
+    }
+  }
+  return sendOnce(
+    'REMINDER_VISITS_NOT_RECORDED',
+    d,
+    [...by.entries()].map(([id, names]) => ({
+      id,
+      title: `Yesterday's site visit${names.length === 1 ? ' has' : 's have'} no result`,
+      message: `${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}. Open Site visits and record what happened, or give a new date.`,
+      link: '/site-visits',
+    })),
+  );
+}
+
 /** Active people with a role, by company (the MD when a company has none). */
 async function holdersByCompany(role: string, fallbackToMd: boolean) {
   const rows = await p.employee.findMany({
@@ -697,6 +737,12 @@ export const REMINDERS: Reminder[] = [
   { type: 'CP_REFERRAL_STALE', from: '10:30', until: '17:00', run: remindCpReferrals },
   { type: 'REMINDER_PROJECT_REVIEWS', from: '10:30', until: '17:00', run: remindProjectReviews },
   { type: 'REMINDER_VISITS_TODAY', from: '08:30', until: '12:00', run: remindVisitsToday },
+  {
+    type: 'REMINDER_VISITS_NOT_RECORDED',
+    from: '10:00',
+    until: '13:00',
+    run: remindVisitsNotRecorded,
+  },
   { type: 'REMINDER_TASKS_TODAY', from: '09:30', until: '13:00', run: remindTasksDue },
   { type: 'REMINDER_CHECK_IN', from: '10:30', until: '11:30', run: remindCheckIn },
   { type: 'REMINDER_HR_QUEUE', from: '10:30', until: '17:00', run: remindHrQueue },

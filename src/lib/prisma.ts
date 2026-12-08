@@ -136,8 +136,10 @@ prisma.$use(async (params, next) => {
 // The Managing Director only gets important notifications (utils/mdNotificationPolicy.ts).
 // Applied here so it holds for every code path that creates a Notification row, and
 // before the push below, so a dropped row is not pushed to the phone either.
+// Asked on the second, small pool (publicPrisma): a notification written inside a transaction would
+// otherwise wait for a second main-pool connection while holding one, and a few at once stall the CRM.
 const isManagingDirector = createMdLookup((employeeId) =>
-  prisma.employeeRole.count({ where: { employee_id: employeeId, role: { name: Roles.MD } } }),
+  publicPrisma.employeeRole.count({ where: { employee_id: employeeId, role: { name: Roles.MD } } }),
 );
 prisma.$use(async (params, next) => {
   if (

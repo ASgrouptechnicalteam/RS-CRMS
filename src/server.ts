@@ -25,6 +25,7 @@ import { productionConfigProblems } from './config/validateEnv';
 import authRoutes from './routes/auth';
 import attendanceRoutes from './routes/attendance';
 import mdRoutes from './routes/md';
+import contactRoutes from './routes/contacts';
 import workLogRoutes from './routes/workLog';
 import financeExportRoutes from './routes/financeExport';
 import cpRoutes from './routes/cp';
@@ -325,6 +326,7 @@ if (mountInternal) {
   app.use('/api/v1/attendance/holidays', auditWrites('HOLIDAY'));
   app.use('/api/v1/attendance', attendanceRoutes);
   app.use('/api/v1/md', mdRoutes);
+  app.use('/api/v1/contacts', contactRoutes);
   app.use('/api/v1/work-log', workLogRoutes);
   app.use('/api/v1/master-leads', masterLeadRoutes);
   app.use('/api/v1/associates', associateRoutes);

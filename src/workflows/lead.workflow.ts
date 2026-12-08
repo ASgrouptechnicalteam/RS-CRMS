@@ -37,6 +37,7 @@ export class LeadWorkflow implements DomainWorkflow {
     LeadStatus.DEMO_COMPLETED,
     LeadStatus.SITE_VISIT_SCHEDULED,
     LeadStatus.SITE_VISIT_COMPLETED,
+    LeadStatus.RE_MATCHING,
     LeadStatus.NEGOTIATION,
     LeadStatus.BOOKING_INITIATED,
   ]);
@@ -100,12 +101,26 @@ export class LeadWorkflow implements DomainWorkflow {
     // after the first visit (needs a new open visit -- guarded below).
     [LeadStatus.SITE_VISIT_COMPLETED]: [
       LeadStatus.NEGOTIATION,
+      LeadStatus.RE_MATCHING,
       LeadStatus.SITE_VISIT_SCHEDULED,
       LeadStatus.DROPPED,
       LeadStatus.BOOKED,
     ],
 
-    [LeadStatus.NEGOTIATION]: [LeadStatus.BOOKING_INITIATED, LeadStatus.DROPPED, LeadStatus.BOOKED],
+    // Looking at another property, place or price: back to price talk, another visit, or closed.
+    [LeadStatus.RE_MATCHING]: [
+      LeadStatus.NEGOTIATION,
+      LeadStatus.SITE_VISIT_SCHEDULED,
+      LeadStatus.DROPPED,
+      LeadStatus.BOOKED,
+    ],
+
+    [LeadStatus.NEGOTIATION]: [
+      LeadStatus.RE_MATCHING,
+      LeadStatus.BOOKING_INITIATED,
+      LeadStatus.DROPPED,
+      LeadStatus.BOOKED,
+    ],
 
     [LeadStatus.BOOKING_INITIATED]: [LeadStatus.BOOKED, LeadStatus.DROPPED],
 
@@ -190,7 +205,8 @@ export class LeadWorkflow implements DomainWorkflow {
       }
       // Going back for another visit needs a visit that has not happened yet.
       if (
-        currentState === LeadStatus.SITE_VISIT_COMPLETED &&
+        (currentState === LeadStatus.SITE_VISIT_COMPLETED ||
+          currentState === LeadStatus.RE_MATCHING) &&
         !liveVisits.some((v: any) => v.status !== 'COMPLETED')
       ) {
         return {

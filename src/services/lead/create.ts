@@ -4,6 +4,9 @@ import { TokenPayload } from '../../utils/jwt';
 import { Roles, Permissions } from '../../shared';
 import { AppError } from './errors';
 import { findLeadIdByPhone } from './duplicates';
+import { reopenDroppedLead } from './recovery';
+import { withBookingCode } from '../siteVisit/shared';
+import { LEAD_SOURCE_NAMES } from './sources';
 import { DO_NOT_CALL_EXIT_REASONS, LEAD_EXIT_REASON_LABELS } from '../../shared';
 import { generateNextLeadCode, calculateLeadScore, syncLeadPreferredLocations } from './shared';
 import { findBestAssigneeForLead } from '../../utils/distributionService';
@@ -18,10 +21,39 @@ import {
 } from '../associate.service';
 const p = prisma;
 
+/** The colleague a lead is handed to: active, same company, and able to work leads. */
+async function leadColleague(companyId: number, employeeId: number) {
+  const target = await p.employee.findFirst({
+    where: {
+      id: employeeId,
+      company_id: companyId,
+      status: 'ACTIVE',
+      deleted_at: null,
+      roles: {
+        some: {
+          role: { permissions: { some: { permission: { name: Permissions.LEADS_UPDATE } } } },
+        },
+      },
+    },
+    select: { id: true, full_name: true, employee_code: true },
+  });
+  if (!target) {
+    throw new AppError(
+      400,
+      'That colleague cannot take leads (not active, or their role cannot work leads).',
+    );
+  }
+  return target;
+}
+
 export async function createLead(
   user: TokenPayload,
   dto: any,
-  opts?: { isPublicSubmission?: boolean },
+  opts?: {
+    isPublicSubmission?: boolean;
+    /** The associate app: a dropped customer is left as it is (their history stays private). */
+    leaveDropped?: boolean;
+  },
 ) {
   // Public-website submissions have no real employee behind them. `user`
   // here is still a real TokenPayload (see routes/public.ts's use of
@@ -171,66 +203,42 @@ export async function createLead(
         };
       }
 
-      if (isAutomatedChannel) {
-        // Task 7: Automated channel -> auto-recover to POOL
-        const recovered = await p.lead.update({
-          where: { id: existingLead.id },
-          data: {
-            status: 'NEW',
-            ownership_type: 'POOL',
-            assigned_to_id: null,
-            assigned_at: null,
-            exit_reason: null,
-            exited_from_status: null,
-          },
-        });
-
-        await p.leadActivity.create({
-          data: {
-            lead_id: existingLead.id,
-            actor_id: user.employeeId || 1,
-            activity_type: 'LEAD_RECOVERED',
-            notes: `Lead automatically recovered to POOL due to new inquiry via ${dto.source}.`,
-          },
-        });
-
-        return {
-          lead: recovered,
-          notice: `This customer was in the CRM before as ${recovered.lead_code}. No new lead was made. The old lead is open again, in the pool.`,
-        };
-      } else {
-        // Task 8: Manual intake -> throw 409 with history
-        const historicalContext = {
-          id: existingLead.id,
-          lead_code: existingLead.lead_code,
-          customer_name: existingLead.customer_name,
-          exit_reason: existingLead.exit_reason,
-          exited_from_status: existingLead.exited_from_status,
-          budget_min: existingLead.budget_min,
-          budget_max: existingLead.budget_max,
-          preferred_location: existingLead.preferred_location,
-          property_type_preference: existingLead.property_type_preference,
-          previous_owner: existingLead.assigned_to?.full_name || 'Unassigned',
-          previous_site_visit: existingLead.site_visits?.[0]
-            ? {
-                property_title: existingLead.site_visits[0].property?.title,
-                property_status: existingLead.site_visits[0].property?.status,
-              }
-            : null,
-        };
-
-        // We stringify the JSON payload in the message so the frontend can parse it.
-        // Or we can throw a custom object. AppError only takes string message.
-        // In express error handler, if message is JSON parseable, it can be passed as JSON.
+      if (opts?.leaveDropped) {
+        throw new AppError(409, 'This customer is already in the CRM.');
+      }
+      const was = `${existingLead.customer_name} is already in the CRM as ${existingLead.lead_code}, which was dropped`;
+      if (dto.initial_stage && dto.initial_stage !== 'ASSIGNED') {
         throw new AppError(
           409,
-          JSON.stringify({
-            code: 'RECOVERABLE_LEAD',
-            message: `Lead ${existingLead.lead_code} previously existed and was ${existingLead.status}.`,
-            existingLead: historicalContext,
-          }),
+          `${was}. Add the customer without a later stage to bring the lead back, then update it there.`,
         );
       }
+      if (existingLead.cp_owner_id && !isPublicSubmission) {
+        throw new AppError(409, `${was}. It is a channel partner's customer.`);
+      }
+      // "Assign to me" or a chosen colleague keeps it; otherwise it is shared out.
+      let ownerId: number | null = null;
+      if (!isPublicSubmission) {
+        if (dto.assign_to_employee_id && dto.assign_to_employee_id !== user.employeeId) {
+          ownerId = (await leadColleague(user.companyId, dto.assign_to_employee_id)).id;
+        } else if (dto.ownership_type === 'DIRECT') {
+          ownerId = user.employeeId;
+        }
+      }
+      const back = await reopenDroppedLead(user, existingLead, {
+        ownerId,
+        via: `a new enquiry (${LEAD_SOURCE_NAMES[dto.source || 'MANUAL_ENTRY'] || dto.source})`,
+      });
+      const nowWith =
+        ownerId === user.employeeId && !isPublicSubmission
+          ? 'It is open again and is with you.'
+          : back.owner
+            ? `It is open again and is with ${back.owner}.`
+            : 'It is open again, and nobody has it yet.';
+      return {
+        lead: back.lead,
+        notice: `${existingLead.customer_name} was in the CRM before as ${existingLead.lead_code}. ${back.history} ${nowWith}`,
+      };
     }
   }
 
@@ -357,28 +365,7 @@ export async function createLead(
     if (resolvedStage) {
       throw new AppError(400, 'A lead handed to a colleague cannot be added at a later stage.');
     }
-    const target = await p.employee.findFirst({
-      where: {
-        id: dto.assign_to_employee_id,
-        company_id: user.companyId,
-        status: 'ACTIVE',
-        deleted_at: null,
-        roles: {
-          some: {
-            role: {
-              permissions: { some: { permission: { name: Permissions.LEADS_UPDATE } } },
-            },
-          },
-        },
-      },
-      select: { id: true, full_name: true, employee_code: true },
-    });
-    if (!target) {
-      throw new AppError(
-        400,
-        'That colleague cannot take leads (not active, or their role cannot work leads).',
-      );
-    }
+    const target = await leadColleague(user.companyId, dto.assign_to_employee_id);
     const creator = await p.employee.findUnique({
       where: { id: user.employeeId },
       select: { full_name: true, employee_code: true },
@@ -445,144 +432,149 @@ export async function createLead(
     validReferralEmployeeId = refEmp.id;
   }
 
-  return await p.$transaction(async (tx: import('@prisma/client').Prisma.TransactionClient) => {
-    const lead = await tx.lead.create({
-      data: {
-        lead_code: leadCode,
-        company_id: user.companyId,
-        branch_id: user.branchId || null,
-        customer_name: dto.customer_name,
-        phone: dto.phone,
-        email: dto.email || null,
-        source: dto.source || 'MANUAL_ENTRY',
-        source_detail: dto.source === 'OTHER' ? dto.source_detail!.trim() : null,
-        status: status,
-        assigned_to_id: assignedToId,
-        assigned_at: assignedToId ? new Date() : null,
-        assignment_type: assignmentType,
-        property_type_preference: dto.property_type_preference || null,
-        budget_min: dto.budget_min || null,
-        budget_max: dto.budget_max || null,
-        // Full multi-location list (§ Phase 2): when preferred_locations[] is
-        // provided, its first entry becomes the primary scalar; otherwise
-        // fall back to the legacy single preferred_location field.
-        preferred_location:
-          (dto.preferred_locations && dto.preferred_locations[0]) || dto.preferred_location || null,
-        notes: dto.notes || null,
-        enquiry_type: dto.enquiry_type || null,
-        preferred_contact_time: dto.preferred_contact_time || null,
-        property_ids: dto.property_ids || undefined,
-        project_id: resolvedStage?.project?.id || dto.project_id || null,
-        created_by_id: isPublicSubmission ? null : user.employeeId,
-        ownership_type: ownershipType,
-        introduced_by_id: dto.introduced_by_id || null,
-        campaign: dto.campaign || null,
-        utm_source: dto.utm_source || null,
-        utm_medium: dto.utm_medium || null,
-        utm_campaign: dto.utm_campaign || null,
-        lead_score: leadScore,
-        sla_breach_at: slaBreachAt,
-        referral_person_name: dto.source === 'REFERRAL' ? dto.referral_person_name || null : null,
-        referral_employee_id: validReferralEmployeeId ?? (colleague ? user.employeeId : null),
-        external_agent_name: fromAssociate ? agent.name : null,
-        external_agent_phone: fromAssociate ? agent.phone : null,
-        external_agent_associate_id: fromAssociate ? agent.code : null,
-        external_agent_company: fromAssociate ? dto.external_agent_company || null : null,
-        associate_id: associateId,
-        last_contacted_at: resolvedStage?.contactedAt || null,
-      },
-    });
-
-    if (dto.preferred_locations && dto.preferred_locations.length > 0) {
-      await syncLeadPreferredLocations(tx, lead.id, dto.preferred_locations);
-    }
-    // A lead makes an enrolled (or dormant) associate active.
-    if (associateId) {
-      await tx.associate.updateMany({
-        where: { id: associateId, pipeline: { in: ['ENROLLED', 'DORMANT'] } },
-        data: { pipeline: 'ACTIVE', pipeline_changed_at: new Date() },
+  const saveLead = (bookingCode: string) =>
+    p.$transaction(async (tx: import('@prisma/client').Prisma.TransactionClient) => {
+      const lead = await tx.lead.create({
+        data: {
+          lead_code: leadCode,
+          company_id: user.companyId,
+          branch_id: user.branchId || null,
+          customer_name: dto.customer_name,
+          phone: dto.phone,
+          email: dto.email || null,
+          source: dto.source || 'MANUAL_ENTRY',
+          source_detail: dto.source === 'OTHER' ? dto.source_detail!.trim() : null,
+          status: status,
+          assigned_to_id: assignedToId,
+          assigned_at: assignedToId ? new Date() : null,
+          assignment_type: assignmentType,
+          property_type_preference: dto.property_type_preference || null,
+          budget_min: dto.budget_min || null,
+          budget_max: dto.budget_max || null,
+          // Full multi-location list (§ Phase 2): when preferred_locations[] is
+          // provided, its first entry becomes the primary scalar; otherwise
+          // fall back to the legacy single preferred_location field.
+          preferred_location:
+            (dto.preferred_locations && dto.preferred_locations[0]) ||
+            dto.preferred_location ||
+            null,
+          notes: dto.notes || null,
+          enquiry_type: dto.enquiry_type || null,
+          preferred_contact_time: dto.preferred_contact_time || null,
+          property_ids: dto.property_ids || undefined,
+          project_id: resolvedStage?.project?.id || dto.project_id || null,
+          created_by_id: isPublicSubmission ? null : user.employeeId,
+          ownership_type: ownershipType,
+          introduced_by_id: dto.introduced_by_id || null,
+          campaign: dto.campaign || null,
+          utm_source: dto.utm_source || null,
+          utm_medium: dto.utm_medium || null,
+          utm_campaign: dto.utm_campaign || null,
+          lead_score: leadScore,
+          sla_breach_at: slaBreachAt,
+          referral_person_name: dto.source === 'REFERRAL' ? dto.referral_person_name || null : null,
+          referral_employee_id: validReferralEmployeeId ?? (colleague ? user.employeeId : null),
+          external_agent_name: fromAssociate ? agent.name : null,
+          external_agent_phone: fromAssociate ? agent.phone : null,
+          external_agent_associate_id: fromAssociate ? agent.code : null,
+          external_agent_company: fromAssociate ? dto.external_agent_company || null : null,
+          associate_id: associateId,
+          last_contacted_at: resolvedStage?.contactedAt || null,
+        },
       });
-    }
 
-    await tx.leadActivity.create({
-      data: {
-        lead_id: lead.id,
-        actor_id: user.employeeId,
-        activity_type: 'LEAD_CREATED',
-        notes: `Lead ${lead.lead_code} registered via ${lead.source}`,
-      },
-    });
+      if (dto.preferred_locations && dto.preferred_locations.length > 0) {
+        await syncLeadPreferredLocations(tx, lead.id, dto.preferred_locations);
+      }
+      // A lead makes an enrolled (or dormant) associate active.
+      if (associateId) {
+        await tx.associate.updateMany({
+          where: { id: associateId, pipeline: { in: ['ENROLLED', 'DORMANT'] } },
+          data: { pipeline: 'ACTIVE', pipeline_changed_at: new Date() },
+        });
+      }
 
-    if (resolvedStage) await applyInitialStage(tx, user, lead, resolvedStage);
-
-    // The number was waiting in Master Data: take it off the pool, so nobody
-    // else is handed it, and say so on the lead.
-    if (masterMatchId) {
-      const taken = await tx.masterLead.updateMany({
-        where: { id: masterMatchId, status: 'NEW' },
-        data: { status: 'ALREADY_LEAD', lead_id: lead.id },
+      await tx.leadActivity.create({
+        data: {
+          lead_id: lead.id,
+          actor_id: user.employeeId,
+          activity_type: 'LEAD_CREATED',
+          notes: `Lead ${lead.lead_code} registered via ${lead.source}`,
+        },
       });
-      if (taken.count > 0) {
+
+      if (resolvedStage) await applyInitialStage(tx, user, lead, resolvedStage, bookingCode);
+
+      // The number was waiting in Master Data: take it off the pool, so nobody
+      // else is handed it, and say so on the lead.
+      if (masterMatchId) {
+        const taken = await tx.masterLead.updateMany({
+          where: { id: masterMatchId, status: 'NEW' },
+          data: { status: 'ALREADY_LEAD', lead_id: lead.id },
+        });
+        if (taken.count > 0) {
+          await tx.leadActivity.create({
+            data: {
+              lead_id: lead.id,
+              actor_id: user.employeeId,
+              activity_type: 'NOTE_ADDED',
+              notes: 'This number was in Master Data. It has been taken off the Master Data list.',
+            },
+          });
+        }
+      }
+
+      if (colleague) {
         await tx.leadActivity.create({
           data: {
             lead_id: lead.id,
             actor_id: user.employeeId,
-            activity_type: 'NOTE_ADDED',
-            notes: 'This number was in Master Data. It has been taken off the Master Data list.',
+            activity_type: 'ASSIGNED_TO_AGENT',
+            notes: `Added by ${colleague.creator} and assigned to ${colleague.name} (${colleague.code}) straight away.`,
+          },
+        });
+        await tx.notification.create({
+          data: {
+            employee_id: colleague.id,
+            type: 'TARGET_ASSIGNED',
+            title: 'A colleague gave you a lead',
+            message: `${colleague.creator} added lead ${lead.customer_name} (${lead.phone}) for you.`,
           },
         });
       }
-    }
 
-    if (colleague) {
-      await tx.leadActivity.create({
-        data: {
-          lead_id: lead.id,
-          actor_id: user.employeeId,
-          activity_type: 'ASSIGNED_TO_AGENT',
-          notes: `Added by ${colleague.creator} and assigned to ${colleague.name} (${colleague.code}) straight away.`,
-        },
-      });
-      await tx.notification.create({
-        data: {
-          employee_id: colleague.id,
-          type: 'TARGET_ASSIGNED',
-          title: 'A colleague gave you a lead',
-          message: `${colleague.creator} added lead ${lead.customer_name} (${lead.phone}) for you.`,
-        },
-      });
-    }
+      if (bestAssignee) {
+        await tx.leadActivity.create({
+          data: {
+            lead_id: lead.id,
+            actor_id: user.employeeId,
+            activity_type: 'ASSIGNED_TO_AGENT',
+            notes: `Auto-distributed to ${bestAssignee.name} (${bestAssignee.employeeCode}) [Weight Score: ${bestAssignee.weight.toFixed(1)}]`,
+          },
+        });
 
-    if (bestAssignee) {
-      await tx.leadActivity.create({
-        data: {
-          lead_id: lead.id,
-          actor_id: user.employeeId,
-          activity_type: 'ASSIGNED_TO_AGENT',
-          notes: `Auto-distributed to ${bestAssignee.name} (${bestAssignee.employeeCode}) [Weight Score: ${bestAssignee.weight.toFixed(1)}]`,
-        },
-      });
+        await tx.notification.create({
+          data: {
+            employee_id: bestAssignee.employeeId,
+            type: 'TARGET_ASSIGNED',
+            title: 'New Lead Auto-Assigned',
+            message: `New Lead ${lead.customer_name} (${lead.phone}) has been assigned to you.`,
+          },
+        });
+        // Web push to auto-assigned employee (outside transaction)
+        notifyEmployee(
+          bestAssignee.employeeId,
+          {
+            type: 'TARGET_ASSIGNED',
+            title: 'New Lead Auto-Assigned',
+            message: `New Lead ${lead.customer_name} (${lead.phone}) has been assigned to you.`,
+          },
+          { skipDbNotification: true },
+        ).catch((err) => logger.error('[WebPush] Lead auto-assign notify:', err));
+      }
 
-      await tx.notification.create({
-        data: {
-          employee_id: bestAssignee.employeeId,
-          type: 'TARGET_ASSIGNED',
-          title: 'New Lead Auto-Assigned',
-          message: `New Lead ${lead.customer_name} (${lead.phone}) has been assigned to you.`,
-        },
-      });
-      // Web push to auto-assigned employee (outside transaction)
-      notifyEmployee(
-        bestAssignee.employeeId,
-        {
-          type: 'TARGET_ASSIGNED',
-          title: 'New Lead Auto-Assigned',
-          message: `New Lead ${lead.customer_name} (${lead.phone}) has been assigned to you.`,
-        },
-        { skipDbNotification: true },
-      ).catch((err) => logger.error('[WebPush] Lead auto-assign notify:', err));
-    }
-
-    return { lead, assignedTo: bestAssignee, assignedToColleague: colleague };
-  });
+      return { lead, assignedTo: bestAssignee, assignedToColleague: colleague };
+    });
+  // A lead added at a visit stage records a visit too, which needs a visit number.
+  return resolvedStage ? await withBookingCode(saveLead) : await saveLead('');
 }

@@ -1,4 +1,5 @@
 import { prisma } from '../lib/prisma';
+import { SCORE_RULES_FROM } from '../utils/time';
 import { logger } from '../utils/logger';
 
 const p = prisma;
@@ -28,6 +29,12 @@ export const overdueInPeriod = (from: Date, to: Date, now: Date = new Date()) =>
   OR: [
     { status: 'OVERDUE', updated_at: { gte: from, lte: to } },
     { status: { in: OPEN_TASK_STATUSES }, target_date: { gte: from, lte: to, lt: now } },
+    // Finished after its time: the penalty stays, in the month it was due.
+    {
+      status: 'COMPLETED',
+      completed_at: { gt: prisma.task.fields.target_date },
+      target_date: { gte: from > SCORE_RULES_FROM ? from : SCORE_RULES_FROM, lte: to },
+    },
   ],
 });
 

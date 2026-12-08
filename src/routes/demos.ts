@@ -22,9 +22,16 @@ router.get(
         status: status as string,
         handler_id: handler_id as string,
         leadId: leadId as string,
+        q: typeof req.query.q === 'string' ? req.query.q.slice(0, 80) : undefined,
       };
-      const demos = await DemoService.listDemos(req.user!, filters);
-      return res.status(200).json({ demos });
+      const limit = parseInt(req.query.limit as string, 10);
+      const page = Number.isFinite(limit)
+        ? {
+            limit: Math.min(Math.max(limit, 1), 500),
+            offset: Math.max(parseInt(req.query.offset as string, 10) || 0, 0),
+          }
+        : undefined;
+      return res.status(200).json(await DemoService.listDemos(req.user!, filters, page));
     } catch (error: any) {
       logger.error('Fetch demos error:', error);
       next(error);

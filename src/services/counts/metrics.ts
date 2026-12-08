@@ -5,6 +5,7 @@ import { DEAL_STATUSES } from './deals';
 import { aboutDaysIn } from './period';
 import { CONNECTED } from '../lead/calls';
 import { overdueInPeriod } from '../taskOverdue';
+import { cancelledBookingIds, chargedAbsences } from '../scoreRules';
 import { CALL_BACK_TITLE_PREFIX } from '../lead/callBacks';
 import { calculateAttendancePoints } from '../../utils/time';
 import { AttendanceStatusType } from '../../shared';
@@ -151,13 +152,17 @@ export async function collectedIn(companyIds: number[], range: Range) {
 export async function outstanding(companyIds: number[], now: Date = new Date()) {
   const ids = Prisma.join(companyIds.length ? companyIds : [0]);
   const statuses = Prisma.join(DEAL_STATUSES);
-  const rows = await p.$queryRaw<{ due: number | null; overdue: number | null }[]>`
-    SELECT COALESCE(SUM(i.expected_amount - i.received_amount), 0) AS due,
-           COALESCE(SUM(CASE WHEN i.due_date < ${now} THEN i.expected_amount - i.received_amount ELSE 0 END), 0) AS overdue
+  // Owed is the unpaid balance of the bookings; overdue needs instalment dates.
+  const owed = await p.booking.aggregate({
+    where: { company_id: { in: companyIds }, status: { in: DEAL_STATUSES } },
+    _sum: { balance_amount: true },
+  });
+  const rows = await p.$queryRaw<{ overdue: number | null }[]>`
+    SELECT COALESCE(SUM(CASE WHEN i.due_date < ${now} THEN i.expected_amount - i.received_amount ELSE 0 END), 0) AS overdue
     FROM Installment i JOIN Booking b ON b.id = i.booking_id
     WHERE b.company_id IN (${ids}) AND b.status IN (${statuses})
       AND i.status NOT IN ('CANCELLED', 'RECEIVED')`;
-  return { amount: Number(rows[0]?.due || 0), overdue: Number(rows[0]?.overdue || 0) };
+  return { amount: num(owed._sum.balance_amount), overdue: Number(rows[0]?.overdue || 0) };
 }
 
 // ---------------------------------------------------------------- funnel
@@ -178,6 +183,7 @@ const STAGE_RANK: Record<string, number> = {
   DEMO_COMPLETED: 2,
   SITE_VISIT_SCHEDULED: 2,
   SITE_VISIT_COMPLETED: 3,
+  RE_MATCHING: 3,
   NEGOTIATION: 3,
   BOOKING_INITIATED: 4,
   BOOKED: 5,
@@ -384,11 +390,20 @@ export async function callsByDay(companyIds: number[], since: Date) {
     FROM LeadActivity la JOIN Lead l ON l.id = la.lead_id
     WHERE la.activity_type = 'CALL_LOGGED' AND l.company_id IN (${ids})
       AND la.created_at >= ${since} GROUP BY d`;
-  return rows.map((r) => ({
-    d: typeof r.d === 'string' ? r.d.slice(0, 10) : r.d.toISOString().slice(0, 10),
-    calls: Number(r.n || 0),
-    connected: Number(r.c || 0),
-  }));
+  const contactRows = await p.$queryRaw<typeof rows>`
+    SELECT DATE(DATE_ADD(cc.called_at, INTERVAL 330 MINUTE)) d, COUNT(*) n,
+      SUM(cc.outcome IN (${connected})) c
+    FROM ContactCall cc JOIN Contact ct ON ct.id = cc.contact_id
+    WHERE ct.company_id IN (${ids}) AND cc.called_at >= ${since} GROUP BY d`;
+  const days = new Map<string, { d: string; calls: number; connected: number }>();
+  for (const r of [...rows, ...contactRows]) {
+    const d = typeof r.d === 'string' ? r.d.slice(0, 10) : r.d.toISOString().slice(0, 10);
+    const day = days.get(d) ?? { d, calls: 0, connected: 0 };
+    day.calls += Number(r.n || 0);
+    day.connected += Number(r.c || 0);
+    days.set(d, day);
+  }
+  return [...days.values()];
 }
 
 /** Friendly names for Lead.source codes. */
@@ -597,6 +612,17 @@ export async function personStats(
     deals ? Promise.resolve(deals) : dealsIn(companyIds, range, ids),
   ]);
   const get = (id: number | null) => (id ? out.get(id) : undefined);
+  const contactCalls = await p.contactCall.groupBy({
+    by: ['employee_id', 'outcome'],
+    where: { employee_id: { in: ids }, ...(range.all ? {} : { called_at: inRange(range) }) },
+    _count: { _all: true },
+  });
+  for (const c of contactCalls) {
+    const s = get(c.employee_id);
+    if (!s) continue;
+    s.calls += c._count._all;
+    if ((CONNECTED as string[]).includes(c.outcome)) s.connected += c._count._all;
+  }
   for (const c of calls) {
     const s = get(c.actor_id);
     if (!s) continue;
@@ -685,12 +711,14 @@ export async function scoreInputs(
   if (ids.length === 0) return out;
   const last = new Date(range.end.getTime() - 1); // inclusive end for lte filters
   const span = { gte: range.start, lte: last };
+  const cancelled = await cancelledBookingIds();
   const [tasks, overdue, reports, events, stamped, adjustments, logs] = await Promise.all([
     p.task.findMany({
       where: {
         assignee_id: { in: ids },
         status: 'COMPLETED',
-        updated_at: span,
+        // The month it was finished, not the month it was last touched.
+        OR: [{ completed_at: span }, { completed_at: null, updated_at: span }],
         NOT: { title: { startsWith: CALL_BACK_TITLE_PREFIX } },
       },
       select: { assignee_id: true, created_by: true },
@@ -717,6 +745,7 @@ export async function scoreInputs(
           ],
         },
         created_at: span,
+        NOT: { action: 'PROPERTY_BOOKED_CONTRIBUTION', entity_id: { in: cancelled } },
       },
       _count: { _all: true },
     }),
@@ -751,6 +780,7 @@ export async function scoreInputs(
     p.attendanceLog.findMany({
       where: { employee_id: { in: ids }, check_in_at: span },
       select: {
+        id: true,
         employee_id: true,
         status: true,
         check_in_at: true,
@@ -780,6 +810,7 @@ export async function scoreInputs(
       attendanceBoost: 0,
       lateCount: 0,
       halfDayCount: 0,
+      veryLateCount: 0,
       manualAdjustmentsTotal: 0,
       manualAdjustmentsCount: 0,
     });
@@ -812,8 +843,10 @@ export async function scoreInputs(
     row.manualAdjustmentsTotal = a._sum.points || 0;
     row.manualAdjustmentsCount = a._count._all;
   }
+  const charged = await chargedAbsences(logs);
   for (const log of logs) {
     const row = out.get(log.employee_id)!;
+    if (charged.has(log.id)) row.veryLateCount = (row.veryLateCount ?? 0) + 1;
     if (log.status === 'PRESENT' || log.status === 'APPROVED_LATE') row.presentCount++;
     if (log.status === 'LATE') row.lateCount++;
     if (log.status === 'HALF_DAY') row.halfDayCount++;

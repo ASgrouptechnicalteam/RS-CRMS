@@ -75,26 +75,15 @@ router.post(
   },
 );
 
-/**
- * Computes an employee's performance score for one calendar month. Shared by
- * /my-score (current month, tiered off the prior month) and the internal
- * prior-month lookup that feeds it — the prior-month call omits
- * `tierBasisScore`, which applies no tier multiplier, so tiers only ever
- * escalate off of an already-flat, untiered figure.
- */
-async function computeMonthScore(
-  employeeId: number,
-  startOfMonth: Date,
-  endOfMonth: Date,
-  tierBasisScore?: number,
-) {
+/** One person's score for one calendar month. */
+async function computeMonthScore(employeeId: number, startOfMonth: Date, endOfMonth: Date) {
   // Night-job events (absence, auto check-out, missing report, cleared desk)
   // count in the month of the day they are about (services/counts/metrics.ts).
   const inputs = await scoreInputs([employeeId], {
     start: startOfMonth,
     end: new Date(endOfMonth.getTime() + 1),
   });
-  return calculatePerformanceScore(inputs.get(employeeId)!, tierBasisScore);
+  return calculatePerformanceScore(inputs.get(employeeId)!);
 }
 
 router.get('/my-score', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
@@ -105,20 +94,10 @@ router.get('/my-score', authenticateToken, async (req: AuthenticatedRequest, res
     const month = req.query.month ? Number(req.query.month) : istMonth;
     const { startOfMonth, endOfMonth } = getISTMonthRange(year, month);
 
-    const prevMonth = month === 1 ? 12 : month - 1;
-    const prevYear = month === 1 ? year - 1 : year;
-    const prevRange = getISTMonthRange(prevYear, prevMonth);
-    const { score: tierBasisScore } = await computeMonthScore(
-      employeeId,
-      prevRange.startOfMonth,
-      prevRange.endOfMonth,
-    );
-
     const { score: totalScore, breakdown } = await computeMonthScore(
       employeeId,
       startOfMonth,
       endOfMonth,
-      tierBasisScore,
     );
 
     return res.status(200).json({ employeeId, score: totalScore, breakdown });

@@ -5,7 +5,7 @@ import { AppError } from './errors';
 import { generateNextLeadCode } from './shared';
 import { notifyEmployee } from '../../utils/notifyEmployee';
 import { logger } from '../../utils/logger';
-import { Roles, DO_NOT_CALL_EXIT_REASONS } from '../../shared';
+import { Roles, DO_NOT_CALL_EXIT_REASONS, LEAD_EXIT_REASON_LABELS } from '../../shared';
 
 /** A "do not call" lead may be brought back only by management (the customer really came back). */
 function assertMayRecover(user: TokenPayload, lead: { exit_reason: string | null }) {
@@ -22,6 +22,96 @@ function assertMayRecover(user: TokenPayload, lead: { exit_reason: string | null
   }
 }
 const p = prisma;
+
+/**
+ * A dropped customer is back: the same lead opens again, so its history carries on
+ * (owner, 2026-12-07). It goes to `ownerId` when somebody asked to keep it, otherwise
+ * it is shared out like a new lead. A channel partner's customer is left unassigned.
+ * The caller has already refused "do not call" numbers.
+ */
+export async function reopenDroppedLead(
+  user: TokenPayload,
+  lead: {
+    id: number;
+    company_id: number;
+    assigned_to_id: number | null;
+    cp_owner_id: number | null;
+    referred_to_cp_id: number | null;
+    exit_reason: string | null;
+    lead_code: string;
+    customer_name: string;
+  },
+  options: { ownerId: number | null; via: string },
+) {
+  const partners = !!(lead.cp_owner_id || lead.referred_to_cp_id);
+  const ownerId = partners
+    ? null
+    : (options.ownerId ?? (await findBestAssigneeForLead(lead.company_id))?.employeeId ?? null);
+  const named = async (id: number | null) => {
+    if (!id) return null;
+    const e = await p.employee.findUnique({
+      where: { id },
+      select: { full_name: true, employee_code: true },
+    });
+    return e ? e.full_name || e.employee_code : null;
+  };
+  const [before, now] = await Promise.all([named(lead.assigned_to_id), named(ownerId)]);
+  const reason = lead.exit_reason
+    ? (LEAD_EXIT_REASON_LABELS as Record<string, string>)[lead.exit_reason] || lead.exit_reason
+    : null;
+  const history = `It had been dropped${reason ? ` (${reason})` : ''}${before ? ` while with ${before}` : ''}.`;
+
+  // Only while it is still dropped, so two people cannot both take it.
+  const opened = await p.lead.updateMany({
+    where: { id: lead.id, status: { in: ['DROPPED', 'CANCELLED'] } },
+    data: {
+      status: ownerId ? 'ASSIGNED' : 'NEW',
+      assigned_to_id: ownerId,
+      assigned_at: ownerId ? new Date() : null,
+      assignment_type: ownerId
+        ? options.ownerId
+          ? 'MANUAL_OVERRIDE'
+          : 'PERFORMANCE_WEIGHTED'
+        : null,
+      ownership_type: options.ownerId ? 'DIRECT' : 'POOL',
+      exit_reason: null,
+      exited_from_status: null,
+    },
+  });
+  const current = await p.lead.findUniqueOrThrow({ where: { id: lead.id } });
+  if (opened.count === 0) return { lead: current, history, owner: null as string | null };
+
+  const actor = user.employeeId || ownerId || 1;
+  await p.leadActivity.create({
+    data: {
+      lead_id: lead.id,
+      actor_id: actor,
+      activity_type: 'LEAD_RECOVERED',
+      notes: `Brought back by ${options.via}. ${history}`,
+    },
+  });
+  if (ownerId) {
+    await p.leadActivity.create({
+      data: {
+        lead_id: lead.id,
+        actor_id: actor,
+        activity_type: 'ASSIGNED_TO_AGENT',
+        notes: `Now with ${now}.`,
+      },
+    });
+    if (ownerId !== user.employeeId) {
+      notifyEmployee(ownerId, {
+        type: 'TARGET_ASSIGNED',
+        title: 'A customer came back',
+        message: `${lead.customer_name} (${lead.lead_code}) is open again and is now yours to call.`,
+        link: `/leads/${lead.id}`,
+        entity_type: 'LEAD',
+        entity_id: lead.id,
+      }).catch((err) => logger.error('[Lead] returning customer notify:', err));
+    }
+  }
+  return { lead: current, history, owner: now };
+}
 
 export async function distributeUnassignedPoolLeads(companyId: number) {
   const unassignedLeads = await p.lead.findMany({

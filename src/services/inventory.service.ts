@@ -123,11 +123,41 @@ export class InventoryService {
     }
     if (filters.type) unitWhere.unit_type = filters.type;
 
+    // The words typed are matched by the database over everything. Matching only the newest rows
+    // after reading them meant an older plot could never be found.
+    const q = filters.q?.trim();
+    if (q) {
+      propertyWhere.AND = [
+        {
+          OR: [
+            { title: { contains: q } },
+            { property_code: { contains: q } },
+            { location: { contains: q } },
+          ],
+        },
+      ];
+      unitWhere.AND = [
+        {
+          OR: [
+            { unit_code: { contains: q } },
+            { unit_number: { contains: q } },
+            { plot_number: { contains: q } },
+            { flat_number: { contains: q } },
+            { villa_number: { contains: q } },
+            { project: { name: { contains: q } } },
+            { project: { location: { contains: q } } },
+          ],
+        },
+      ];
+    }
+
     // Overfetch a page's worth from each source so a merge-and-slice still
     // fills a full page even when one source dominates the results.
     const fetchSize = skip + take;
 
-    const [properties, units] = await Promise.all([
+    const [propertyCount, unitCount, properties, units] = await Promise.all([
+      p.property.count({ where: propertyWhere }),
+      p.projectUnit.count({ where: unitWhere }),
       p.property.findMany({
         where: propertyWhere,
         take: fetchSize,
@@ -193,9 +223,14 @@ export class InventoryService {
     });
 
     const merged = [...propertyItems, ...unitItems]
-      .filter((item) => applyCommonFilters(item, filters))
+      // Already matched on `q` by the database; the rest of the filters apply here.
+      .filter((item) => applyCommonFilters(item, { ...filters, q: undefined }))
       .sort((a, b) => b.created_at.getTime() - a.created_at.getTime());
 
-    return { items: merged.slice(skip, skip + take), total: merged.length };
+    const narrowed = filters.location || filters.min_price != null || filters.max_price != null;
+    return {
+      items: merged.slice(skip, skip + take),
+      total: narrowed ? merged.length : propertyCount + unitCount,
+    };
   }
 }

@@ -8,7 +8,8 @@
  *
  * Important for the MD:
  *  - something waiting for the MD's approval (project, expense refund, property),
- *  - a site visit nobody accepted that is now overdue,
+ *  - a booking form or monthly budget to approve,
+ *  - a site visit nobody can take, one passed up by a manager, or one overdue and not accepted,
  *  - the weekly report,
  *  - a request in the approvals queue (leave, early checkout, work from home).
  *
@@ -23,6 +24,10 @@ const MD_IMPORTANT_TYPES = new Set([
   'EXPENSE_REFUND_AWAITING_MD',
   'SITE_VISIT_ESCALATED',
   'REPORT_READY',
+  // Waiting for the MD's yes: a booking form, and the month's petty cash budget.
+  'BOOKING_FORM_SUBMITTED',
+  'BOOKING_APPROVAL_REMINDER',
+  'BUDGET_APPROVAL',
   // A lead referred to a partner: sent, partner did not respond, partner declined, booked.
   'CP_REFERRAL_SENT',
   'CP_REFERRAL_STALE',

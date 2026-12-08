@@ -7,6 +7,7 @@ import { AttendanceStatusType } from '../shared';
 import { calculateAttendancePoints, morningTimes, NO_LATE_MARK_FROM } from '../utils/time';
 import { PERFORMANCE_WEIGHTS } from './performance-metric';
 import { overdueInPeriod } from './taskOverdue';
+import { cancelledBookingIds, chargedAbsences } from './scoreRules';
 import { aboutDaysIn } from './counts/period';
 
 const p = prisma;
@@ -43,7 +44,10 @@ export async function scoreEvents(employeeId: number, from: Date, to: Date): Pro
     where: {
       assignee_id: employeeId,
       status: 'COMPLETED',
-      updated_at: { gte: from, lte: to },
+      OR: [
+        { completed_at: { gte: from, lte: to } },
+        { completed_at: null, updated_at: { gte: from, lte: to } },
+      ],
       // Keep in sync with /my-score: self-assigned tasks don't earn points,
       // so they must not appear here as if they did.
       created_by: { not: employeeId },
@@ -112,7 +116,7 @@ export async function scoreEvents(employeeId: number, from: Date, to: Date): Pro
       points: -1.0,
       type: 'PENALTY',
       description: `Overdue task: "${t.title}"`,
-      timestamp: t.updated_at,
+      timestamp: t.status === 'COMPLETED' ? t.target_date : t.updated_at,
     });
   }
 
@@ -130,7 +134,9 @@ export async function scoreEvents(employeeId: number, from: Date, to: Date): Pro
   }
 
   const auditEvents = await auditEventsQuery;
+  const cancelled = new Set(await cancelledBookingIds());
   for (const b of auditEvents) {
+    if (b.action === 'PROPERTY_BOOKED_CONTRIBUTION' && cancelled.has(b.entity_id)) continue;
     if (b.action === 'DAILY_REPORT_BELOW_TARGET') {
       events.push({
         id: `bt-${b.id}`,
@@ -228,9 +234,20 @@ export async function scoreEvents(employeeId: number, from: Date, to: Date): Pro
   }
 
   const attendanceLogs = await attendanceLogsQuery;
+  const charged = await chargedAbsences(attendanceLogs);
   for (const log of attendanceLogs) {
     const ts = log.check_in_at || new Date();
-    if (log.status === 'LATE') {
+    if (charged.has(log.id)) {
+      events.push({
+        id: `att-abs-${log.id}`,
+        action: 'ABSENT_CHECKIN',
+        title: 'Marked Absent',
+        points: -PERFORMANCE_WEIGHTS.veryLatePenalty,
+        type: 'PENALTY',
+        description: 'Checked in after 2 PM, or the check-in was not accepted',
+        timestamp: ts,
+      });
+    } else if (log.status === 'LATE') {
       events.push({
         id: `att-late-${log.id}`,
         action: 'LATE_CHECKIN',

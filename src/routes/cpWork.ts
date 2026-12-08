@@ -22,9 +22,11 @@ import {
 } from '../services/cpCustomer';
 import { requireCp, requireOwner, asUser, CpRequest } from './cp';
 import { projectFactsFor } from '../services/projectFacts';
+import { VisitNextStep, VisitNextStepSchema, stageAfterVisit } from '../shared/siteVisit';
 import { generateNextLeadCode } from '../services/lead/shared';
 import { bookVisit } from '../services/siteVisit/booking';
 import { advanceLead } from '../services/siteVisit/direct';
+import { rescheduleVisit } from '../services/siteVisit/lifecycle';
 import { notifyEmployee } from '../utils/notifyEmployee';
 import {
   readCpLeadSheet,
@@ -298,10 +300,14 @@ const withCrm = async (companyId: number, leads: any[]) => {
   return leads.map((l) => {
     const v = visit.get(l.lead_id);
     const newer = v && (!l.last_called_at || v.completed_at > l.last_called_at);
+    const own = visits.filter((x: any) => x.lead_id === l.lead_id);
+    const crm = status.get(l.lead_id) ?? null;
+    // Another visit still to come shows as "Site visit", even when price talk had started.
+    const ahead = own.some((x: any) => x.status !== 'COMPLETED');
     return {
       ...l,
-      crm_status: status.get(l.lead_id) ?? null,
-      visited: readyForPriceTalk(visits.filter((x: any) => x.lead_id === l.lead_id)),
+      crm_status: ahead && crm === 'NEGOTIATION' ? null : crm,
+      visited: readyForPriceTalk(own),
       shown_interest: newer ? interestOfRating(v.rating) : l.interest,
     };
   });
@@ -355,6 +361,34 @@ const namesOf = async (cpId: number) => {
   return new Map<number, string>(users.map((u: any) => [u.id, u.full_name]));
 };
 
+/** The three lists of the Customers screen. "To call": call-backs due today, and customers nobody has called. */
+const LISTS: Record<string, (l: any, endOfToday: number) => boolean> = {
+  call: (l, endOfToday) =>
+    !l.do_not_call &&
+    l.step !== 'CLOSED' &&
+    l.step !== 'BOOKED' &&
+    (l.next_follow_up_at ? l.next_follow_up_at.getTime() <= endOfToday : l.step === 'NEW'),
+  all: (l) => l.step !== 'CLOSED',
+  closed: (l) => l.step === 'CLOSED',
+};
+
+/** A visit our office cancelled leaves no visit to wait for: the customer goes back to "need known". */
+const releaseCancelledVisits = async (cpId: number) => {
+  const booked = await p.cpLead.findMany({
+    where: { cp_id: cpId, status: 'VISIT_BOOKED', lead_id: { not: null } },
+    select: { id: true, lead_id: true },
+  });
+  if (!booked.length) return;
+  const live = await p.siteVisitBooking.findMany({
+    where: { lead_id: { in: booked.map((l: any) => l.lead_id) }, status: { not: 'CANCELLED' } },
+    select: { lead_id: true },
+  });
+  const has = new Set(live.map((v: any) => v.lead_id));
+  const stale = booked.filter((l: any) => !has.has(l.lead_id)).map((l: any) => l.id);
+  if (stale.length)
+    await p.cpLead.updateMany({ where: { id: { in: stale } }, data: { status: 'INTERESTED' } });
+};
+
 router.get(
   '/leads',
   requireCp,
@@ -362,6 +396,10 @@ router.get(
     const status = String(req.query.status || '');
     const q = String(req.query.q || '').trim();
     const assigned = String(req.query.assigned_to || '');
+    const list = String(req.query.list || '');
+    const step = String(req.query.step || '');
+    const limit = Math.min(Math.max(Number(req.query.limit) || 300, 1), 5000);
+    await releaseCancelledVisits(req.cp!.id);
     const scope = leadScope(req) as any;
     const where: any = { ...scope };
     const and: any[] = [];
@@ -378,19 +416,27 @@ router.get(
       where.assigned_to_id = assigned === 'none' ? null : Number(assigned) || -1;
     }
     if (and.length) where.AND = and;
+    // shortcut: reads the person's whole list to count and order it. Fine for some thousands of
+    // customers; beyond that, store the step on the row and page in the database.
     const [rows, byStatus, names] = await Promise.all([
-      p.cpLead.findMany({
-        where,
-        orderBy: [{ next_follow_up_at: 'asc' }, { id: 'desc' }],
-        take: 300,
-      }),
+      p.cpLead.findMany({ where, orderBy: { id: 'desc' } }),
       p.cpLead.groupBy({ by: ['status'], where: scope, _count: { _all: true } }),
       namesOf(req.cp!.id),
     ]);
-    const latest = rows.length
+    const views = (await withCrm(req.cp!.company_id, rows)).map((l: any) => leadView(l, names));
+    const today = getISTComponents(new Date()).dateString;
+    const endOfToday = new Date(`${today}T23:59:59.999+05:30`).getTime();
+    const picked = views.filter(
+      (l: any) => (!LISTS[list] || LISTS[list](l, endOfToday)) && (!step || l.step === step),
+    );
+    // Promised calls first, the longest waiting on top; then the newest customers.
+    const due = (l: any) => l.next_follow_up_at?.getTime() ?? Number.MAX_SAFE_INTEGER;
+    picked.sort((a: any, b: any) => due(a) - due(b));
+    const page = picked.slice(0, limit);
+    const latest = page.length
       ? await p.cpLeadActivity.groupBy({
           by: ['cp_lead_id'],
-          where: { cp_id: req.cp!.id, cp_lead_id: { in: rows.map((l: any) => l.id) } },
+          where: { cp_id: req.cp!.id, cp_lead_id: { in: page.map((l: any) => l.id) } },
           _max: { id: true },
         })
       : [];
@@ -408,9 +454,15 @@ router.get(
         })
       : [];
     const last = new Map<number, any>(lines.map((a: any) => [a.cp_lead_id, a]));
-    const known = await withCrm(req.cp!.company_id, rows);
     return res.status(200).json({
-      leads: known.map((l: any) => ({ ...leadView(l, names), last: last.get(l.id) ?? null })),
+      leads: page.map((l: any) => ({ ...l, last: last.get(l.id) ?? null })),
+      total: picked.length,
+      lists: Object.fromEntries(
+        Object.entries(LISTS).map(([k, is]) => [
+          k,
+          views.filter((l: any) => is(l, endOfToday)).length,
+        ]),
+      ),
       counts: Object.fromEntries(byStatus.map((s: any) => [s.status, s._count._all])),
     });
   }),
@@ -560,6 +612,7 @@ router.get(
   '/leads/:id',
   requireCp,
   handle(async (req, res) => {
+    await releaseCancelledVisits(req.cp!.id);
     const l = await ownLead(req, idOf(req.params.id));
     const [activities, names] = await Promise.all([
       p.cpLeadActivity.findMany({
@@ -603,6 +656,7 @@ router.get(
       manager: seen.pm,
       can_finish: seen.can_finish,
       can_record: seen.can_record,
+      can_change: seen.can_change,
       interest: interestOfRating(seen.rating),
       // Only the partner's own words about a visit they ran; our staff's notes stay in our office.
       feedback: seen.run_by === 'PARTNER' ? v.feedback_notes : null,
@@ -696,6 +750,7 @@ router.post(
     const status = String(req.body?.status || '');
     if (!(LEAD_STATUSES as readonly string[]).includes(status))
       throw fail(400, 'Pick a valid status.');
+    await releaseCancelledVisits(req.cp!.id);
     const l = await ownLead(req, idOf(req.params.id));
     if (isDoNotCall(l.exit_reason)) throw fail(409, NEVER_CALL);
     if (l.status === 'VISIT_BOOKED')
@@ -1110,6 +1165,7 @@ router.get(
   requireCp,
   handle(async (req, res) => {
     const cp = req.cp!;
+    await releaseCancelledVisits(cp.id);
     const scope = leadScope(req) as any;
     const istNow = new Date(Date.now() + 330 * 60000);
     const today = istNow.toISOString().slice(0, 10);
@@ -1154,7 +1210,7 @@ router.get(
           ? Promise.resolve(0)
           : p.booking.count({
               where: {
-                opportunity: { lead: { cp_owner_id: cp.id } },
+                ...bookingsOfLeads({ cp_owner_id: cp.id }),
                 booking_date: { gte: monthStart },
               },
             }),
@@ -1223,6 +1279,7 @@ router.get(
         next: nextVisits.map((v: any) => toCpVisit(v, cp.id)),
       },
       bookings_this_month: bookings,
+      office_bookings_this_month: cp.user ? 0 : await officeBookings(cp.id, { gte: monthStart }),
       team,
     });
   }),
@@ -1540,7 +1597,14 @@ const visitSelect = {
 } as const;
 
 /** Accepted and not closed: includes the office's reconfirmation call still being open. */
-const PARTNER_FINISHABLE = ['ACCEPTED', 'PENDING_CUSTOMER_RECONFIRMATION', 'CONFIRMED', 'ACTIVE'];
+// ON_HOLD: the office could not reach the customer, but they came anyway.
+const PARTNER_FINISHABLE = [
+  'ACCEPTED',
+  'PENDING_CUSTOMER_RECONFIRMATION',
+  'CONFIRMED',
+  'ACTIVE',
+  'ON_HOLD',
+];
 /** The visit day (India) has come. */
 const dayHasCome = (d: Date) =>
   getISTComponents(d).dateString <= getISTComponents(new Date()).dateString;
@@ -1552,6 +1616,11 @@ const isTheirCustomer = (v: any, cpId: number) =>
 /** A visit our office gave to this partner: they are on it and none of our project managers is. */
 const givenToPartner = (v: any, cpId: number) =>
   v.assigned_agent_id === cpId && !v.project_manager_id;
+
+/** Still open, and theirs to move or cancel (an offer is answered with Accept or Decline first). */
+const canChange = (v: any, cpId: number) =>
+  !['COMPLETED', 'CANCELLED'].includes(v.status) &&
+  (isTheirCustomer(v, cpId) || (givenToPartner(v, cpId) && v.status !== 'PENDING_ACCEPTANCE'));
 
 /** The partner's view of a visit: built field by field, never by spreading a record. */
 const toCpVisit = (v: any, cpId: number) => {
@@ -1589,6 +1658,7 @@ const toCpVisit = (v: any, cpId: number) => {
     can_finish: own && v.assigned_agent_id === cpId && PARTNER_FINISHABLE.includes(v.status),
     // The result is entered from the visit day; before that the visit can only be cancelled.
     can_record: dayHasCome(v.scheduled_date),
+    can_change: canChange(v, cpId),
     offered,
     rating: own ? v.rating : undefined,
     pm: v.project_manager
@@ -1875,8 +1945,91 @@ router.post(
 
 const FinishSchema = z.object({
   rating: z.enum(['HOT_INTERESTED', 'WARM', 'COLD', 'NOT_INTERESTED']),
+  next_step: VisitNextStepSchema,
   feedback_notes: z.string().trim().min(3).max(1000),
 });
+
+/**
+ * Tells our people on this visit what the channel partner did: the project manager (of the visit, else of
+ * the project or property), whoever runs it, the lead's owner and the booker.
+ */
+const tellOurPeople = async (req: CpRequest, visitId: number, title: string, what: string) => {
+  const v = await p.siteVisitBooking.findUnique({
+    where: { id: visitId },
+    select: {
+      booking_code: true,
+      telecaller_id: true,
+      assigned_agent_id: true,
+      project_manager_id: true,
+      project: { select: { assigned_pm_id: true } },
+      property: { select: { assigned_pm_id: true } },
+      lead: { select: { assigned_to_id: true, customer_name: true } },
+    },
+  });
+  if (!v) return;
+  const pm = v.project_manager_id ?? v.project?.assigned_pm_id ?? v.property?.assigned_pm_id;
+  const ids = [pm, v.assigned_agent_id, v.lead?.assigned_to_id, v.telecaller_id].filter(
+    (id, i, all): id is number => !!id && id !== req.cp!.id && all.indexOf(id) === i,
+  );
+  if (!ids.length) return;
+  await notifyEmployee(ids, {
+    type: 'SYSTEM_ALERT',
+    title,
+    message:
+      `Site visit ${v.booking_code} (${v.lead?.customer_name}), channel partner ${req.cp!.full_name || req.cp!.employee_code}: ${what}`.slice(
+        0,
+        500,
+      ),
+    link: '/site-visits',
+  }).catch((err) => logger.error('[cp-visit] notify our side:', err));
+};
+
+/** The channel partner's own customer has visited: our lead moves on too. It is never dropped here. */
+const moveOwnLeadOn = async (
+  leadId: number,
+  visitId: number,
+  rating: string,
+  cpId: number,
+  next?: VisitNextStep,
+) => {
+  const more = await p.siteVisitBooking.count({
+    where: { lead_id: leadId, id: { not: visitId }, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
+  });
+  if (more) return;
+  const stage = stageAfterVisit(next, rating === 'NOT_INTERESTED');
+  const to = stage === 'DROPPED' ? 'SITE_VISIT_COMPLETED' : stage;
+  const early = [
+    'NEW',
+    'CONTACTED',
+    'QUALIFIED',
+    'DEMO_SCHEDULED',
+    'DEMO_COMPLETED',
+    'SITE_VISIT_SCHEDULED',
+    ...(to !== 'SITE_VISIT_COMPLETED' ? ['SITE_VISIT_COMPLETED'] : []),
+    ...(next && to === 'NEGOTIATION' ? ['RE_MATCHING'] : []),
+    ...(next && to === 'RE_MATCHING' ? ['NEGOTIATION'] : []),
+  ];
+  const moved = await p.lead.updateMany({
+    where: { id: leadId, status: { in: early } },
+    data: { status: to },
+  });
+  if (moved.count)
+    await p.leadActivity.create({
+      data: {
+        lead_id: leadId,
+        actor_id: cpId,
+        activity_type: 'STATUS_CHANGE',
+        notes: `Moved to ${to.replace(/_/g, ' ').toLowerCase()} after the channel partner's site visit.`,
+      },
+    });
+};
+
+const RATING_WORDS: Record<string, string> = {
+  HOT_INTERESTED: 'very interested',
+  WARM: 'maybe',
+  COLD: 'not much interested',
+  NOT_INTERESTED: 'not interested',
+};
 
 router.post(
   '/visits/:id/finish',
@@ -1903,6 +2056,7 @@ router.post(
           status: 'COMPLETED',
           completed_at: new Date(),
           rating: body.data.rating,
+          next_step: body.data.next_step || null,
           feedback_notes: body.data.feedback_notes,
         },
       }),
@@ -1941,6 +2095,17 @@ router.post(
         }),
       ]);
     }
+    if (v.lead?.cp_owner_id === me) {
+      await moveOwnLeadOn(v.lead_id, id, body.data.rating, me, body.data.next_step).catch((err) =>
+        logger.error('[cp-visit] lead not moved on:', err),
+      );
+    }
+    await tellOurPeople(
+      req,
+      id,
+      'Channel partner recorded a visit',
+      `visit done, customer ${RATING_WORDS[body.data.rating]}. ${body.data.feedback_notes}`,
+    );
     // A customer of ours (not the partner's): our lead moves on as it does when our staff record a visit.
     if (!isTheirCustomer(v, me)) {
       await advanceLead(
@@ -1949,8 +2114,53 @@ router.post(
         id,
         body.data.rating,
         body.data.feedback_notes,
+        body.data.next_step,
       ).catch((err) => logger.error('[cp-visit] lead not moved on:', err));
     }
+    return res.status(200).json({ ok: true });
+  }),
+);
+
+/** The visit, if this person may move or cancel it. */
+const visitToChange = async (req: CpRequest, id: number) => {
+  const scope = await visitScope(req);
+  const v = await p.siteVisitBooking.findFirst({ where: { id, ...scope }, select: visitSelect });
+  const me = req.cp!.id;
+  if (!v || !(isTheirCustomer(v, me) || givenToPartner(v, me))) throw fail(404, 'Visit not found');
+  if (['COMPLETED', 'CANCELLED'].includes(v.status))
+    throw fail(409, 'This visit is already closed.');
+  if (!canChange(v, me)) throw fail(409, 'Accept or decline this visit first.');
+  return v;
+};
+
+router.post(
+  '/visits/:id/move',
+  requireCp,
+  handle(async (req, res) => {
+    const when = new Date(String(req.body?.scheduled_date || ''));
+    if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 3600e3)
+      throw fail(400, 'Pick a date and time that has not passed.');
+    const id = idOf(req.params.id);
+    const v = await visitToChange(req, id);
+    // Our people on the visit are told by the move itself; the person going confirms the new date.
+    await rescheduleVisit(
+      asUser(req),
+      id,
+      { scheduled_date: when.toISOString() },
+      { channelPartner: true },
+    );
+    const mine = await p.cpLead.findFirst({ where: { cp_id: req.cp!.id, lead_id: v.lead_id } });
+    if (mine)
+      await p.cpLeadActivity.create({
+        data: {
+          cp_lead_id: mine.id,
+          cp_id: req.cp!.id,
+          actor_user_id: req.cp!.user?.id ?? null,
+          actor_name: actorName(req),
+          kind: 'NOTE',
+          notes: `Visit moved to ${when.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })}.`,
+        },
+      });
     return res.status(200).json({ ok: true });
   }),
 );
@@ -1962,38 +2172,21 @@ router.post(
     const reason = String(req.body?.reason || '').trim();
     if (reason.length < 3) throw fail(400, 'Say why the visit is cancelled.');
     const id = idOf(req.params.id);
-    const scope = await visitScope(req);
-    const v = await p.siteVisitBooking.findFirst({ where: { id, ...scope }, select: visitSelect });
+    const v = await visitToChange(req, id);
     const me = req.cp!.id;
-    if (!v || v.assigned_agent_id !== me || !(isTheirCustomer(v, me) || givenToPartner(v, me))) {
-      throw fail(404, 'Visit not found');
-    }
-    // An offer is answered with Accept or Decline, not cancelled.
-    if (v.status === 'PENDING_ACCEPTANCE' && !v.lead?.cp_owner_id)
-      throw fail(409, 'Accept or decline this visit first.');
-    if (['COMPLETED', 'CANCELLED'].includes(v.status))
-      throw fail(409, 'This visit is already closed.');
     await p.siteVisitBooking.update({
       where: { id },
       data: { status: 'CANCELLED', cancellation_reason: reason.slice(0, 500) },
     });
-    // A visit of ours that the partner calls off: the booker needs to know.
-    if (!isTheirCustomer(v, me)) {
-      const booked = await p.siteVisitBooking.findUnique({
-        where: { id },
-        select: { telecaller_id: true, booking_code: true },
-      });
-      await notifyEmployee(booked.telecaller_id, {
-        type: 'SYSTEM_ALERT',
-        title: 'Channel partner cancelled the visit',
-        message:
-          `Site visit ${booked.booking_code} was cancelled by the channel partner: ${reason}`.slice(
-            0,
-            500,
-          ),
-        link: '/site-visits',
-      }).catch((err) => logger.error('[cp-visit] notify booker:', err));
-    }
+    await p.leadActivity.create({
+      data: {
+        lead_id: v.lead_id,
+        actor_id: me,
+        activity_type: 'SITE_VISIT_CANCELLED',
+        notes: `Cancelled by the channel partner: ${reason}`.slice(0, 1000),
+      },
+    });
+    await tellOurPeople(req, id, 'Channel partner cancelled the visit', `cancelled. ${reason}`);
     const mine = await p.cpLead.findFirst({ where: { cp_id: req.cp!.id, lead_id: v.lead_id } });
     if (mine) {
       // With no other visit to come, the customer goes back to "need known", unless an earlier visit
@@ -2030,13 +2223,41 @@ const csvCell = (v: unknown) => {
     v === null || v === undefined
       ? ''
       : v instanceof Date
-        ? v.toISOString().slice(0, 16).replace('T', ' ')
+        ? // India time
+          new Date(v.getTime() + 330 * 60000).toISOString().slice(0, 16).replace('T', ' ')
         : String(v);
   if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return `"${s.replace(/"/g, '""')}"`;
 };
 const toCsv = (head: string[], rows: unknown[][]) =>
   '﻿' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+
+/**
+ * Live bookings of these leads. A booking is tied to its lead through the deal, or (for the booking form)
+ * through the customer made from the lead.
+ */
+const bookingsOfLeads = (lead: object) => ({
+  status: { not: 'CANCELLED' },
+  OR: [{ opportunity: { lead } }, { customer: { origin_lead: lead } }],
+});
+
+/** Bookings of customers our office gave this channel partner: counted apart from their own. */
+const officeBookings = async (cpId: number, booked: { gte: Date; lte?: Date }) => {
+  const given = await p.cpReferral.findMany({
+    where: { cp_id: cpId, status: { in: ['ACCEPTED', 'BOOKED'] } },
+    select: { lead_id: true },
+  });
+  if (!given.length) return 0;
+  return p.booking.count({
+    where: {
+      ...bookingsOfLeads({
+        id: { in: given.map((r: any) => r.lead_id) },
+        OR: [{ cp_owner_id: null }, { cp_owner_id: { not: cpId } }],
+      }),
+      booking_date: booked,
+    },
+  });
+};
 
 const range = (req: CpRequest) => {
   const to = req.query.to ? new Date(`${String(req.query.to)}T23:59:59+05:30`) : new Date();
@@ -2067,7 +2288,7 @@ async function reportData(req: CpRequest) {
       take: 2000,
     }),
     p.booking.findMany({
-      where: { opportunity: { lead: { cp_owner_id: cpId } }, booking_date: { gte: from, lte: to } },
+      where: { ...bookingsOfLeads({ cp_owner_id: cpId }), booking_date: { gte: from, lte: to } },
       select: { booking_code: true, status: true, booking_date: true, agreed_price: true },
       orderBy: { booking_date: 'desc' },
       take: 2000,
@@ -2120,6 +2341,7 @@ async function reportData(req: CpRequest) {
         booked_by: bookedBy.get(byLead.get(v.lead_id) as number) || 'Channel partner',
       })),
     },
+    office_bookings: await officeBookings(cpId, { gte: from, lte: to }),
     bookings: {
       total: bookings.length,
       by_status: countBy(bookings, (b: any) => b.status),

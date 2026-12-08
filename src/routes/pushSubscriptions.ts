@@ -37,7 +37,7 @@ const pushEndpoint = z
       return false;
     }
   }, 'Not a browser push address');
-const PushSubscribeSchema = z.object({
+export const PushSubscribeSchema = z.object({
   endpoint: pushEndpoint,
   keys: z.object({ p256dh: z.string().min(1).max(200), auth: z.string().min(1).max(100) }),
   expirationTime: z.number().nullable().optional(),
@@ -87,6 +87,24 @@ router.post(
   },
 );
 
+/** One browser belongs to one person at a time: whoever signed in on it last. */
+export async function saveSubscription(
+  employeeId: number,
+  endpoint: string,
+  keys: { p256dh: string; auth: string },
+  userAgent?: string,
+) {
+  await p.pushSubscription.deleteMany({ where: { endpoint, employee_id: { not: employeeId } } });
+  const data = { p256dh: keys.p256dh, auth: keys.auth, user_agent: userAgent || null };
+  // Full endpoint, the same value `create` stores. The unique index only covers the first
+  // 200 characters, but Prisma compares this field against the whole column.
+  await p.pushSubscription.upsert({
+    where: { employee_id_endpoint: { employee_id: employeeId, endpoint } },
+    update: data,
+    create: { employee_id: employeeId, endpoint, ...data },
+  });
+}
+
 // POST /api/v1/push/subscribe
 // Save a new push subscription for the logged-in employee
 router.post(
@@ -102,32 +120,7 @@ router.post(
     }
 
     try {
-      // Upsert: if already subscribed with same endpoint, just update
-      await p.pushSubscription.upsert({
-        where: {
-          employee_id_endpoint: {
-            employee_id: employeeId,
-            // Full endpoint, same value `create` stores below. The unique index
-            // only covers the first 200 chars, but Prisma compares this field
-            // against the whole column -- passing a truncated value here never
-            // matched any endpoint longer than 200 chars, so every re-subscribe
-            // fell through to `create` and hit the unique index (500).
-            endpoint,
-          },
-        },
-        update: {
-          p256dh: keys.p256dh,
-          auth: keys.auth,
-          user_agent: req.headers['user-agent'] || null,
-        },
-        create: {
-          employee_id: employeeId,
-          endpoint,
-          p256dh: keys.p256dh,
-          auth: keys.auth,
-          user_agent: req.headers['user-agent'] || null,
-        },
-      });
+      await saveSubscription(employeeId, endpoint, keys, req.headers['user-agent']);
 
       return res.status(200).json({ message: 'Push subscription saved.' });
     } catch (error) {

@@ -32,6 +32,7 @@ export async function getUnclaimedLeads(user: TokenPayload) {
       preferred_locations: { orderBy: { sort_order: 'asc' } },
     },
     orderBy: { created_at: 'desc' }, // latest first (owner, 2026-11-14)
+    take: 200, // a banner to act on, not an archive
   });
 }
 
@@ -236,6 +237,7 @@ export async function getDistributionMonitor(companyId: number) {
           'DEMO_COMPLETED',
           'SITE_VISIT_SCHEDULED',
           'SITE_VISIT_COMPLETED',
+          'RE_MATCHING',
           'NEGOTIATION',
           'BOOKING_INITIATED',
         ],

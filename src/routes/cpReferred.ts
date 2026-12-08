@@ -460,15 +460,20 @@ router.post(
     // The visit is booked on OUR lead; cp_owner_id is left alone (the customer is not the partner's own).
     const self = body.data.mode === 'SELF';
     const user = { ...asUser(req), permissions: [Permissions.SITE_VISITS_CREATE] };
-    const visit: any = await bookVisit(user as any, {
-      lead_id: r.lead_id,
-      scheduled_date: when.toISOString(),
-      project_id: body.data.project_id || undefined,
-      property_id: body.data.property_id || undefined,
-      notes:
-        `Booked by ${actorName(req)} (channel partner ${cp.full_name || cp.employee_code}, referred lead). ${body.data.notes || ''}`.trim(),
-      direct: self,
-    });
+    const visit: any = await bookVisit(
+      user as any,
+      {
+        lead_id: r.lead_id,
+        scheduled_date: when.toISOString(),
+        project_id: body.data.project_id || undefined,
+        property_id: body.data.property_id || undefined,
+        notes:
+          `Booked by ${actorName(req)} (channel partner ${cp.full_name || cp.employee_code}, referred lead). ${body.data.notes || ''}`.trim(),
+        direct: self,
+      },
+      // own() above has checked that this lead was transferred to this channel partner.
+      { referredToCaller: true },
+    );
     if (self) {
       await p.siteVisitBooking.update({
         where: { id: visit.id },

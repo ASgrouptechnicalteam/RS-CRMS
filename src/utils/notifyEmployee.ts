@@ -83,7 +83,10 @@ export async function notifyEmployee(
               is_read: false,
               ...(payload.entity_type && payload.entity_id != null
                 ? { entity_type: payload.entity_type, entity_id: payload.entity_id }
-                : {}),
+                : // Kept so tapping it in the bell opens the same screen as the phone alert.
+                  payload.link?.startsWith('/')
+                  ? { entity_type: payload.link.slice(0, 190) }
+                  : {}),
             },
           }),
       );

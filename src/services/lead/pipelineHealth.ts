@@ -23,6 +23,7 @@ export const STAGES: { status: string; label: string; stuckAfterDays: number }[]
   { status: 'DEMO_COMPLETED', label: 'Demo done', stuckAfterDays: 4 },
   { status: 'SITE_VISIT_SCHEDULED', label: 'Site visit planned', stuckAfterDays: 3 },
   { status: 'SITE_VISIT_COMPLETED', label: 'Site visit done', stuckAfterDays: 4 },
+  { status: 'RE_MATCHING', label: 'Re-matching', stuckAfterDays: 7 },
   { status: 'NEGOTIATION', label: 'Negotiation', stuckAfterDays: 7 },
   { status: 'BOOKING_INITIATED', label: 'Booking', stuckAfterDays: 5 },
 ];
@@ -113,7 +114,9 @@ export async function getPipelineHealth(
       _count: { _all: true },
     }),
   ]);
-  const lastActivity = new Map<number, Date>(lastAny.map((r: any) => [r.lead_id, r._max.created_at]));
+  const lastActivity = new Map<number, Date>(
+    lastAny.map((r: any) => [r.lead_id, r._max.created_at]),
+  );
   const lastCall = new Map<number, Date>(calls.map((r: any) => [r.lead_id, r._max.created_at]));
   const callCount = new Map<number, number>(calls.map((r: any) => [r.lead_id, r._count._all]));
   const hasTask = new Set<number>(tasks.filter((r: any) => r.lead_id).map((r: any) => r.lead_id));
@@ -205,10 +208,7 @@ export async function getPipelineHealth(
         reasons.push('NOT_CALLED_RECENTLY');
     }
     if (!hasTask.has(l.id)) reasons.push('NO_FOLLOW_UP');
-    if (
-      ['QUALIFIED', 'DEMO_COMPLETED', 'NEGOTIATION'].includes(l.status) &&
-      !hasVisit.has(l.id)
-    )
+    if (['QUALIFIED', 'DEMO_COMPLETED', 'NEGOTIATION'].includes(l.status) && !hasVisit.has(l.id))
       reasons.push('NO_VISIT_PLANNED');
     if (!place || !l.budget_max) reasons.push('MISSING_DETAILS');
     if (place) {

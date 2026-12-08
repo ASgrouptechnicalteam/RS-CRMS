@@ -7,6 +7,7 @@
 // and their location; doubtful check-ins wait for the manager. A duty day worked
 // earns one comp-off day. The reporting manager (or HR / MD) decides the requests.
 import { logger } from '../../utils/logger';
+import { contactCallCount } from '../../services/contactCalls';
 import { recheckAbsences } from '../../services/absenceRecheck';
 import { Router, Response } from 'express';
 import multer from 'multer';
@@ -17,12 +18,7 @@ import { validateRequestBody } from '../../middleware/validate';
 import { Roles } from '../../shared';
 import { getAccessibleCompanyIds } from '../../authz/dataScope';
 import { notifyEmployee } from '../../utils/notifyEmployee';
-import {
-  calculateAttendanceStatus,
-  getISTComponents,
-  getISTMidnightInstant,
-  toHolidayDateKey,
-} from '../../utils/time';
+import { getISTComponents, getISTMidnightInstant, toHolidayDateKey } from '../../utils/time';
 import { processImageBuffer, getStorageService } from '../../services/storage.service';
 import {
   dayInfo,
@@ -44,6 +40,7 @@ import {
   SITE_RADIUS_M,
 } from '../../services/checkinProof.service';
 import { tellCheckIn } from '../../services/attendanceNotice';
+import { checkInStatus } from '../../services/dayRules';
 
 const router = Router();
 const p = prisma;
@@ -429,7 +426,9 @@ async function workEvidence(employeeId: number, dateString: string) {
     }),
   ]);
   return {
-    calls: acts.filter((a) => a.activity_type === 'CALL_LOGGED').length,
+    calls:
+      acts.filter((a) => a.activity_type === 'CALL_LOGGED').length +
+      (await contactCallCount(employeeId, range.gte, range.lt)),
     activities: acts.length,
     first_activity: acts[0]?.created_at || null,
     last_activity: acts[acts.length - 1]?.created_at || null,
@@ -1009,20 +1008,11 @@ router.post(
       );
       if (ai.flag) flags.push(ai.flag);
 
-      const late = await p.attendanceProposal.findFirst({
-        where: {
-          employee_id: employee.id,
-          type: 'LATE_CHECKIN',
-          status: 'APPROVED',
-          target_date: dayRange(dateString),
-        },
-        select: { id: true },
-      });
       const log = await p.attendanceLog.create({
         data: {
           employee_id: employee.id,
           check_in_at: now,
-          status: calculateAttendanceStatus(now, !!late, employee.employment_type || 'FULL_TIME'),
+          status: await checkInStatus(employee.id, now, employee.employment_type),
           source: 'APP_SELFIE',
           notes: `${info.duty ? 'Duty day' : 'Field day'} check-in from the phone (${placeType === 'OFFICE' ? 'office' : 'field'})${flags.length ? ' - waiting for HR check' : ''}`,
         },

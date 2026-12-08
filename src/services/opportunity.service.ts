@@ -489,7 +489,10 @@ export class OpportunityService {
     });
 
     const TERMINAL_STAGES = ['BOOKED', 'DROPPED'];
-    const activeOpps = allOpps.filter((o) => !TERMINAL_STAGES.includes(o.lead?.status || ''));
+    // A customer in Re-matching has no property yet: not part of the open value until they do.
+    const activeOpps = allOpps.filter(
+      (o) => ![...TERMINAL_STAGES, 'RE_MATCHING'].includes(o.lead?.status || ''),
+    );
     const now = Date.now();
 
     // --- Count by stage ---

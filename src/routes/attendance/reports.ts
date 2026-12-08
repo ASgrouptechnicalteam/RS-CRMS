@@ -18,9 +18,13 @@ router.get(
     try {
       const { dateString } = getISTComponents(new Date());
 
-      // Fetch all attendance logs that occurred today
-      const allLogs = await p.attendanceLog.findMany({
-        where: { employee: { company_id: req.user!.companyId } },
+      // Today's check-ins only: reading every record ever got slower each day.
+      const start = getISTMidnightInstant(dateString);
+      const logs = await p.attendanceLog.findMany({
+        where: {
+          employee: { company_id: req.user!.companyId },
+          check_in_at: { gte: start, lt: new Date(start.getTime() + 24 * 60 * 60 * 1000) },
+        },
         orderBy: { check_in_at: 'desc' },
         include: {
           employee: {
@@ -32,13 +36,7 @@ router.get(
         },
       });
 
-      // Filter for today in IST
-      const todayLogs = allLogs.filter((l: any) => {
-        if (!l.check_in_at) return false;
-        return getISTComponents(new Date(l.check_in_at)).dateString === dateString;
-      });
-
-      return res.status(200).json({ logs: todayLogs });
+      return res.status(200).json({ logs });
     } catch (error) {
       logger.error('Live attendance error:', error);
       return res.status(500).json({ error: 'Failed to load live attendance' });

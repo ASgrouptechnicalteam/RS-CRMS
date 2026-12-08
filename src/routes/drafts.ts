@@ -494,7 +494,7 @@ router.get(
       await store.pipeTo(att.storage_path, res, start);
       res.end();
     } catch (err: any) {
-      if (res.headersSent) {
+      if (res.headersSent || res.destroyed) {
         // The viewer stopped watching, or storage dropped: just close.
         return res.destroy();
       }

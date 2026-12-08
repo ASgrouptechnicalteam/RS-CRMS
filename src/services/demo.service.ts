@@ -96,7 +96,9 @@ function hideCustomerDetails(user: TokenPayload, demo: any) {
 
 export async function listDemos(
   user: TokenPayload,
-  filters: { status?: string; handler_id?: string; leadId?: string },
+  filters: { status?: string; handler_id?: string; leadId?: string; q?: string },
+  /** One page, newest first, with the total. Without it, the whole list. */
+  page?: { limit: number; offset: number },
 ) {
   const whereCondition: any = {
     lead: { company_id: user.companyId },
@@ -140,15 +142,27 @@ export async function listDemos(
     whereCondition.handler_id = parseInt(filters.handler_id, 10);
   }
 
+  const q = filters.q?.trim();
+  if (q) {
+    whereCondition.AND = [
+      ...[whereCondition.AND || []].flat(),
+      { lead: { OR: [{ customer_name: { contains: q } }, { phone: { contains: q } }] } },
+    ];
+  }
+
+  // Finished demos are read newest first; upcoming ones soonest first.
+  const newestFirst = filters.status === 'COMPLETED';
   const demos = await p.demo.findMany({
     where: whereCondition,
     include: DEMO_DETAILS,
-    orderBy: { scheduled_at: 'asc' },
+    orderBy: [{ scheduled_at: newestFirst ? 'desc' : 'asc' }, { id: 'desc' }],
+    ...(page ? { take: page.limit, skip: page.offset } : {}),
   });
+  const total = page ? await p.demo.count({ where: whereCondition }) : demos.length;
 
   for (const demo of demos) hideCustomerDetails(user, demo);
 
-  return demos;
+  return { demos, total };
 }
 
 export async function getDemo(user: TokenPayload, demoId: number) {

@@ -11,6 +11,7 @@ import {
   visitDoneBy,
   visitDoneWhere,
 } from './counts/metrics';
+import { contactCallCount, splitContactCalls } from './contactCalls';
 
 const p = prisma;
 
@@ -188,13 +189,15 @@ export async function measureMetric(
   }
   switch (metric) {
     case 'CALLS':
-      return p.leadActivity.count({
-        where: {
-          actor_id: employeeId,
-          activity_type: 'CALL_LOGGED',
-          created_at: { gte: start, lt: end },
-        },
-      });
+      return (
+        (await p.leadActivity.count({
+          where: {
+            actor_id: employeeId,
+            activity_type: 'CALL_LOGGED',
+            created_at: { gte: start, lt: end },
+          },
+        })) + (await contactCallCount(employeeId, start, end))
+      );
     case 'VISITS_BOOKED':
       return p.siteVisitBooking.count({
         where: { ...visitBookedBy(employeeId), ...visitBookedWhere({ start, end }) },
@@ -236,7 +239,10 @@ export async function measureMetric(
           return !!f && f.actor === employeeId && f.at >= start && f.at < end;
         }).length;
       }
-      return metric === 'NEW_CALLS' ? firstMine : calls.length - firstMine;
+      const contacts = await splitContactCalls(employeeId, start, end);
+      return metric === 'NEW_CALLS'
+        ? firstMine + contacts.fresh
+        : calls.length - firstMine + contacts.total - contacts.fresh;
     }
     case 'LEADS_WORKED': {
       const rows = await p.leadActivity.findMany({

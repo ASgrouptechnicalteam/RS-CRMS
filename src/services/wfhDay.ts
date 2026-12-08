@@ -4,7 +4,8 @@
  * - Check-out shows from 5:30 PM; the button opens from 6:00 PM, after the daily report.
  */
 import { prisma } from '../lib/prisma';
-import { calculateAttendanceStatus, getISTComponents, getISTMidnightInstant } from '../utils/time';
+import { getISTComponents, getISTMidnightInstant } from '../utils/time';
+import { checkInStatus, mayCheckOutNow, OFFICE_CHECK_OUT_FROM } from './dayRules';
 import { dayInfo } from './workCalendar';
 import { getLogoutBlockers } from './dayPlan.service';
 import { tellCheckIn } from './attendanceNotice';
@@ -13,7 +14,7 @@ const p = prisma;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const CHECK_OUT_SHOWN_FROM = '17:30';
-export const CHECK_OUT_OPEN_FROM = '18:00';
+export const CHECK_OUT_OPEN_FROM = OFFICE_CHECK_OUT_FROM;
 
 const dayRange = (dateString: string) => {
   const start = getISTMidnightInstant(dateString);
@@ -52,25 +53,12 @@ export async function markCheckInFromRequest(proposal: {
   });
   if (already) return null;
 
-  const lateApproved = await p.attendanceProposal.findFirst({
-    where: {
-      employee_id: employee.id,
-      type: 'LATE_CHECKIN',
-      status: 'APPROVED',
-      target_date: dayRange(day),
-    },
-    select: { id: true },
-  });
   // The same time rules as pressing "Check in" at that moment.
   const log = await p.attendanceLog.create({
     data: {
       employee_id: employee.id,
       check_in_at: proposal.created_at,
-      status: calculateAttendanceStatus(
-        proposal.created_at,
-        !!lateApproved,
-        employee.employment_type || 'FULL_TIME',
-      ),
+      status: await checkInStatus(employee.id, proposal.created_at, employee.employment_type),
       source: 'REMOTE',
       notes: 'Work from home (checked in at the time the request was sent)',
     },
@@ -87,17 +75,8 @@ export async function checkOutState(employee: {
 }) {
   const { dateString, timeString } = getISTComponents(new Date());
   const range = dayRange(dateString);
-  const [early, report, blockers] = await Promise.all([
-    // An emergency early logout (approved, or still waiting) opens check-out before 6 PM.
-    p.attendanceProposal.findFirst({
-      where: {
-        employee_id: employee.id,
-        type: 'EARLY_CHECKOUT',
-        status: { in: ['APPROVED', 'PENDING'] },
-        target_date: range,
-      },
-      select: { id: true },
-    }),
+  const [timeOk, report, blockers] = await Promise.all([
+    mayCheckOutNow(employee.id),
     employee.report_required
       ? p.dailyReport.findFirst({
           where: { employee_id: employee.id, submitted_at: range },
@@ -106,10 +85,9 @@ export async function checkOutState(employee: {
       : null,
     getLogoutBlockers(employee, 'check out'),
   ]);
-  const timeOk = timeString >= CHECK_OUT_OPEN_FROM || !!early;
   const reportNeeded = employee.report_required && !report;
   return {
-    show: timeString >= CHECK_OUT_SHOWN_FROM || !!early,
+    show: timeString >= CHECK_OUT_SHOWN_FROM || timeOk,
     can_check_out: timeOk && !reportNeeded && !blockers.blocked,
     time_ok: timeOk,
     report_needed: reportNeeded,

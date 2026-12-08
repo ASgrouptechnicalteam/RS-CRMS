@@ -1,4 +1,5 @@
 import { logger } from '../utils/logger';
+import { contactCallCount } from '../services/contactCalls';
 import { prisma } from '../lib/prisma';
 import { Prisma } from '@prisma/client';
 import { notifyEmployee } from '../utils/notifyEmployee';
@@ -420,7 +421,9 @@ export const dailyAttendanceRollupJob = async (referenceDate: Date = new Date())
           select: { activity_type: true, created_at: true },
           orderBy: { created_at: 'asc' },
         });
-        const calls = acts.filter((a) => a.activity_type === 'CALL_LOGGED').length;
+        const calls =
+          acts.filter((a) => a.activity_type === 'CALL_LOGGED').length +
+          (await contactCallCount(s.id, yesterdayStart, midnightInstant));
         const spanMin = acts.length
           ? (acts[acts.length - 1].created_at.getTime() - acts[0].created_at.getTime()) / 60000
           : 0;
@@ -985,12 +988,18 @@ export const siteVisitEscalationJob = async () => {
       link: '/site-visits',
     };
 
-    if (needsMD && !visit.escalation!.managing_director_notified_at) {
+    // An MD told while the visit was still ahead (nobody could take it) is told again once
+    // its time has passed.
+    const mdTold = visit.escalation!.managing_director_notified_at;
+    if (needsMD && (!mdTold || mdTold < visit.scheduled_date)) {
       // Atomic conditional update
       const updateRes = await prisma.siteVisitEscalation.updateMany({
         where: {
           site_visit_booking_id: visit.id,
-          managing_director_notified_at: null,
+          OR: [
+            { managing_director_notified_at: null },
+            { managing_director_notified_at: { lt: visit.scheduled_date } },
+          ],
         },
         data: { managing_director_notified_at: now },
       });
@@ -1041,21 +1050,27 @@ export const staleRescheduleSweepJob = async () => {
     select: { id: true, lead_code: true, customer_name: true, assigned_to_id: true },
   });
 
+  // Asked again only after two more days: the earlier notification says when. The lead
+  // itself is not touched, so "last contacted" stays the day somebody really contacted them.
+  const TITLE = 'Lead Inactive After Cancellation';
+  const asked = await prisma.notification.findMany({
+    where: { title: TITLE, created_at: { gte: twoDaysAgo } },
+    select: { entity_id: true },
+  });
+  const askedAbout = new Set(asked.map((n) => n.entity_id));
+
   let notifiedCount = 0;
   for (const lead of staleLeads) {
-    if (lead.assigned_to_id) {
+    if (lead.assigned_to_id && !askedAbout.has(lead.id)) {
       await notifyEmployee([lead.assigned_to_id], {
         type: 'SYSTEM_ALERT',
-        title: 'Lead Inactive After Cancellation',
+        title: TITLE,
         message: `Lead ${lead.lead_code} (${lead.customer_name}) has had no update for 2 days since their site visit was cancelled. Are you sure you want to drop the lead?`,
         link: `/leads/${lead.id}`,
+        entity_type: 'LEAD',
+        entity_id: lead.id,
       });
       notifiedCount++;
-      // Touch last_contacted_at so we don't spam them every hour
-      await prisma.lead.update({
-        where: { id: lead.id },
-        data: { last_contacted_at: new Date() },
-      });
     }
   }
 

@@ -1,6 +1,6 @@
 import { TokenPayload } from '../utils/jwt';
 import { Roles } from '../shared';
-import { Booking } from '@prisma/client';
+import { Booking, Prisma } from '@prisma/client';
 
 /**
  * Phase 5 - Booking Resource Scope Policy
@@ -24,6 +24,17 @@ export class BookingPolicy {
         Roles.DATA_ENTRY_OPERATOR,
       ].includes(r as any),
     );
+  }
+
+  /**
+   * What the booking list and search may show; put inside an AND. Someone who is only a
+   * telecaller or agent gets the bookings assigned to them, the same ones canView opens.
+   * Empty for everyone else.
+   */
+  static listScope(user: TokenPayload): Prisma.BookingWhereInput {
+    const ownOnly =
+      user.roles.length > 0 && user.roles.every((r) => r === Roles.TELECALLER || r === Roles.AGENT);
+    return ownOnly ? { assigned_employee_id: user.employeeId } : {};
   }
 
   /**

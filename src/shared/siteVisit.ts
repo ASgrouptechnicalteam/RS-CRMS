@@ -110,6 +110,29 @@ export const SiteVisitOutcomeSchema = z
   });
 export type SiteVisitOutcomeInput = z.infer<typeof SiteVisitOutcomeSchema>;
 
+// What the customer wants after a site visit, and the lead stage that follows.
+export const VISIT_NEXT_STEPS = {
+  READY_TO_BOOK: { label: 'Ready to book', stage: 'NEGOTIATION' },
+  PRICE_TALK: { label: 'Interested, talking about price', stage: 'NEGOTIATION' },
+  FAMILY_VISIT: { label: 'Will come again with family', stage: 'NEGOTIATION' },
+  NEEDS_TIME: { label: 'Needs time to decide', stage: 'NEGOTIATION' },
+  HOME_LOAN: { label: 'Checking home loan', stage: 'NEGOTIATION' },
+  DIFFERENT_PRICE: { label: 'Wants a different price range', stage: 'RE_MATCHING' },
+  DIFFERENT_LOCATION: { label: 'Wants a different location', stage: 'RE_MATCHING' },
+  DIFFERENT_TYPE: { label: 'Wants a different property type or size', stage: 'RE_MATCHING' },
+  LAYOUT_VASTU: { label: 'Did not like the facing, vastu or layout', stage: 'RE_MATCHING' },
+  COMPARING: { label: 'Comparing with other builders', stage: 'RE_MATCHING' },
+  NOT_INTERESTED: { label: 'Not interested at all', stage: 'DROPPED' },
+} as const;
+export type VisitNextStep = keyof typeof VISIT_NEXT_STEPS;
+export type VisitStage = 'NEGOTIATION' | 'RE_MATCHING' | 'DROPPED';
+export const VisitNextStepSchema = z
+  .enum(Object.keys(VISIT_NEXT_STEPS) as [VisitNextStep, ...VisitNextStep[]])
+  .optional();
+/** The stage the choice leads to; older screens send no choice, only the rating. */
+export const stageAfterVisit = (next: VisitNextStep | undefined, notInterested: boolean) =>
+  (next ? VISIT_NEXT_STEPS[next].stage : notInterested ? 'DROPPED' : 'NEGOTIATION') as VisitStage;
+
 export const SiteVisitCompleteSchema = z.object({
   // No .min(1): a visit with no property attached (a valid, real booking
   // state — see SiteVisitCreateSchema's optional property_id) has nothing to
@@ -120,6 +143,7 @@ export const SiteVisitCompleteSchema = z.object({
   feedback_notes: z.string().optional(),
   proof_photo_url: z.string().optional(),
   rating: z.string().optional(),
+  next_step: VisitNextStepSchema,
 });
 export type SiteVisitCompleteInput = z.infer<typeof SiteVisitCompleteSchema>;
 

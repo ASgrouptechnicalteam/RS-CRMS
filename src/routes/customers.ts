@@ -41,7 +41,9 @@ router.get(
       const limit = Math.min(Math.max(parseInt(req.query.limit as string) || 2000, 1), 1000);
       const offset = Math.max(parseInt(req.query.offset as string) || 0, 0);
 
-      const { customers, total } = await CustomerService.getCustomers(req.user!, limit, offset);
+      // `search` is what the booking and complaint pickers have always sent.
+      const q = String(req.query.q || req.query.search || '').slice(0, 80);
+      const { customers, total } = await CustomerService.getCustomers(req.user!, limit, offset, q);
       return res.status(200).json({ customers, total, pagination: { limit, offset, total } });
     } catch (error: any) {
       return handleServiceError(error, res);

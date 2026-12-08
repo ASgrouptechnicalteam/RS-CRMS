@@ -1,5 +1,6 @@
 import { prisma } from '../../lib/prisma';
 import { TokenPayload } from '../../utils/jwt';
+import { VISIT_NEXT_STEPS, VisitNextStep, stageAfterVisit } from '../../shared/siteVisit';
 import { Roles, Permissions } from '../../shared';
 import { can } from '../../authz/authorization';
 import { WorkflowEngine } from '../../workflows/workflowEngine';
@@ -225,23 +226,11 @@ export async function escalateVisit(user: TokenPayload, visitId: number, reason:
       await tx.notification.createMany({
         data: mds.map((m) => ({
           employee_id: m.id,
-          type: 'SYSTEM_ALERT' as const,
+          type: 'SITE_VISIT_ESCALATED',
           title: 'Site Visit Escalated',
           message: `Site visit ${visit.booking_code} could not be assigned to a PM/Agent. Reason: ${reason}`,
         })),
       });
-      // Web push to the MD(s) (outside transaction)
-      for (const m of mds) {
-        notifyEmployee(
-          m.id,
-          {
-            type: 'SYSTEM_ALERT',
-            title: 'Site Visit Escalated',
-            message: `Site visit ${visit.booking_code} escalated — no PM/Agent available.`,
-          },
-          { skipDbNotification: true },
-        ).catch((err) => logger.error('[WebPush] Site visit escalate:', err));
-      }
     }
 
     return updated;
@@ -298,9 +287,17 @@ export async function rescheduleVisit(
   user: TokenPayload,
   visitId: number,
   data: { scheduled_date?: string; property_ids?: number[]; project_unit_ids?: number[] },
+  // channelPartner: routes/cpWork has already checked that this visit is theirs to move.
+  opts: { channelPartner?: boolean } = {},
 ) {
-  const visit = await findVisitForUser(user, visitId, { verifyAction: true });
+  const visit = opts.channelPartner
+    ? await p.siteVisitBooking.findUniqueOrThrow({
+        where: { id: visitId },
+        include: { lead: true },
+      })
+    : await findVisitForUser(user, visitId, { verifyAction: true });
   const isAuthorized =
+    opts.channelPartner ||
     can(user, Permissions.SITE_VISITS_VERIFY, visit) ||
     user.roles.includes(Roles.PROJECT_MANAGER) ||
     (user.permissions || []).includes(Permissions.SITE_VISITS_ACCEPT) ||
@@ -320,6 +317,28 @@ export async function rescheduleVisit(
     };
   }
 
+  if (visit.status === 'CANCELLED' && visit.lead.status === 'DROPPED') {
+    throw {
+      status: 409,
+      message: 'This lead is dropped. Bring the customer back first, then book a visit.',
+    };
+  }
+  // A visit can only be moved onto this company's own properties and units.
+  const companyId = visit.lead.company_id;
+  const wantedProperties = data.property_ids ?? [];
+  const wantedUnits = data.project_unit_ids ?? [];
+  if (
+    (wantedProperties.length &&
+      (await p.property.count({
+        where: { id: { in: wantedProperties }, company_id: companyId },
+      })) !== new Set(wantedProperties).size) ||
+    (wantedUnits.length &&
+      (await p.projectUnit.count({ where: { id: { in: wantedUnits }, company_id: companyId } })) !==
+        new Set(wantedUnits).size)
+  ) {
+    throw { status: 404, message: 'One or more properties or units not found' };
+  }
+
   // Moving a visit follows the same two rules as booking one (2026-11-26).
   const movedTo = data.scheduled_date ? new Date(data.scheduled_date).getTime() : null;
   if (movedTo !== null && movedTo !== new Date(visit.scheduled_date).getTime()) {
@@ -329,8 +348,14 @@ export async function rescheduleVisit(
     await assertNoOtherVisitThen(visit.lead_id, movedTo, visitId);
   }
 
-  const partnerId = await partnerOfVisit(visit);
-  const status = statusAfterMove(visit, partnerId, user.employeeId);
+  const runner = await partnerOfVisit(visit);
+  // A partner moving a visit they are going on has agreed to the new date already.
+  const movedByRunner = runner === user.employeeId;
+  const partnerId = movedByRunner ? null : runner;
+  const status =
+    movedByRunner && visit.visit_type !== 'DIRECT'
+      ? 'ACCEPTED'
+      : statusAfterMove(visit, partnerId, user.employeeId);
   const date = data.scheduled_date ? new Date(data.scheduled_date) : visit.scheduled_date;
 
   const extra: any = {};
@@ -389,10 +414,15 @@ export async function rescheduleVisit(
     return row;
   });
 
-  if (partnerId) await offerToPartner(partnerId, visit.booking_code, true);
-  const tell = [partnerId ? null : visit.project_manager_id, visit.telecaller_id].filter(
-    (id, i, all): id is number => !!id && id !== user.employeeId && all.indexOf(id) === i,
-  );
+  // A partner running a direct visit has nothing to accept, so they are simply told.
+  const offered = visit.visit_type === 'DIRECT' ? null : partnerId;
+  if (offered) await offerToPartner(offered, visit.booking_code, true);
+  // The person sent to run it is told as well as the manager and the booker.
+  const tell = [
+    offered ? null : visit.project_manager_id,
+    offered ? null : visit.assigned_agent_id,
+    visit.telecaller_id,
+  ].filter((id, i, all): id is number => !!id && id !== user.employeeId && all.indexOf(id) === i);
   if (tell.length) {
     await notifyEmployee(tell, {
       type: 'SYSTEM_ALERT',
@@ -647,7 +677,9 @@ export async function completeVisit(
   feedback_notes?: string,
   proof_photo_url?: string,
   rating?: string,
+  next_step?: VisitNextStep,
 ) {
+  if (next_step === 'NOT_INTERESTED') rating = 'NOT_INTERESTED';
   await findVisitForUser(user, visitId);
   const visit = await p.siteVisitBooking.findFirst({
     where: { id: visitId },
@@ -735,11 +767,19 @@ export async function completeVisit(
   const allNotInterested =
     (outcomes.length > 0 && outcomes.every((o: any) => o.outcome === 'NOT_INTERESTED')) ||
     (outcomes.length === 0 && rating === 'NOT_INTERESTED');
+  // "What happens next?" decides the stage; without it, the outcomes do.
+  const stage = stageAfterVisit(next_step, allNotInterested);
 
   // What goes on the lead's timeline: the real result, not just a count
   // (owner, 2026-11-21): which properties and units, liked or not and why, the
   // rating, and what the PM wrote.
-  const completionNote = await describeVisitCompletion(visit, outcomes, feedback_notes, rating);
+  const completionNote = await describeVisitCompletion(
+    visit,
+    outcomes,
+    feedback_notes,
+    rating,
+    next_step,
+  );
 
   const result = await p.$transaction(
     async (tx: import('@prisma/client').Prisma.TransactionClient) => {
@@ -783,6 +823,7 @@ export async function completeVisit(
           // Keep the photo uploaded while the visit was running.
           proof_photo_url: proof_photo_url || visit.proof_photo_url || null,
           rating: rating || null,
+          next_step: next_step || null,
           completed_at: new Date(),
         },
       });
@@ -803,12 +844,13 @@ export async function completeVisit(
       // With nothing marked "interested" and not everything "not interested"
       // (e.g. a project visit where no unit was picked), the lead still goes
       // to Negotiation on an estimate -- decision D9, deliberate.
-      (updated as any)._outcomeBranch = allNotInterested ? 'DROP' : 'NEGOTIATE';
-      (updated as any)._dropReason = allNotInterested
-        ? dropReasonFromOutcomes(
-            outcomes.map((o: any) => o.outcome_reason).concat([feedback_notes]),
-          )
-        : undefined;
+      (updated as any)._stage = stage;
+      (updated as any)._dropReason =
+        stage === 'DROPPED'
+          ? dropReasonFromOutcomes(
+              outcomes.map((o: any) => o.outcome_reason).concat([feedback_notes]),
+            )
+          : undefined;
 
       // § Phase 7 — a completed visit always has someone who actually ran it
       // (agent takes priority over PM when both are set, matching how the
@@ -858,6 +900,7 @@ export async function describeVisitCompletion(
   outcomes: any[],
   feedback_notes?: string,
   rating?: string,
+  next_step?: VisitNextStep,
 ): Promise<string> {
   const propertyIds = outcomes.filter((o) => o.property_id != null).map((o) => o.property_id);
   const unitIds = outcomes.filter((o) => o.project_unit_id != null).map((o) => o.project_unit_id);
@@ -890,6 +933,7 @@ export async function describeVisitCompletion(
   });
   const parts = [`Site visit ${visit.booking_code} completed.`];
   if (rating) parts.push(`Customer response: ${pretty(rating)}.`);
+  if (next_step) parts.push(`Next: ${VISIT_NEXT_STEPS[next_step].label}.`);
   if (lines.length) parts.push(lines.join('; ') + '.');
   if (feedback_notes?.trim()) parts.push(`Feedback: ${feedback_notes.trim()}`);
   return parts.join(' ');

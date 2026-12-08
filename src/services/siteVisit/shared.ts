@@ -116,6 +116,26 @@ export async function findVisitForUser(
   return visit;
 }
 
+/**
+ * Runs `save` with a fresh visit number, and again with the next one when somebody else took it first.
+ * The number is read BEFORE any transaction opens: asking inside one needs a second database connection,
+ * and a handful of bookings at the same moment then stall the whole CRM (audit, 2026-12-07).
+ */
+export async function withBookingCode<T>(save: (bookingCode: string) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    const code = await generateNextBookingCode();
+    try {
+      return await save(code);
+    } catch (err: any) {
+      const taken =
+        err?.code === 'P2034' ||
+        (err?.code === 'P2002' && String(err.meta?.target).includes('booking_code'));
+      if (!taken || attempt >= 10) throw err;
+      await new Promise((r) => setTimeout(r, Math.random() * 50 * attempt));
+    }
+  }
+}
+
 export async function generateNextBookingCode(): Promise<string> {
   const currentYear = new Date().getFullYear();
   const prefix = `RRH-SV-${currentYear}-`;

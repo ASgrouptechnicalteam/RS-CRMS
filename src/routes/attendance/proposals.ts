@@ -4,7 +4,6 @@ import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma';
 import { authenticateToken, AuthenticatedRequest, requireRole } from '../../middleware/auth';
 import {
-  calculateAttendanceStatus,
   getISTComponents,
   getISTDayOfWeek,
   getISTMidnightInstant,
@@ -20,6 +19,7 @@ import { getAccessibleCompanyIds } from '../../authz/dataScope';
 import { uncalledAssigned } from '../../services/lead/masterLeads';
 
 import { markCheckInFromRequest } from '../../services/wfhDay';
+import { checkInStatus, tellApprovers } from '../../services/dayRules';
 
 const router = Router();
 
@@ -87,7 +87,10 @@ router.post(
   validateRequestBody(LateProposalSchema),
   async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { hours, minutes } = getISTComponents(new Date());
+      const { hours, minutes, dateString: today } = getISTComponents(new Date());
+      if (String(req.body.date) < today) {
+        return res.status(400).json({ error: 'Late requests are for today or a later day.' });
+      }
       const currentMinutes = hours * 60 + minutes;
       const cutoff = 10 * 60; // 10:00 AM
 
@@ -123,6 +126,12 @@ router.post(
           }),
         },
       });
+
+      void tellApprovers(
+        req.user!.employeeId,
+        'Late arrival request',
+        `will be late on ${req.body.date} (about ${req.body.expected_time}): ${req.body.reason}`,
+      );
 
       return res.status(201).json({
         message: 'Late proposal submitted successfully to HR queue',
@@ -280,6 +289,12 @@ router.post(
         },
       });
 
+      void tellApprovers(
+        req.user!.employeeId,
+        'Leave request',
+        `asks for leave on ${startKey}${endKey === startKey ? '' : ` to ${endKey}`}: ${reason}`,
+      );
+
       return res.status(201).json({
         message:
           days.length === 1
@@ -306,6 +321,14 @@ router.post(
       const { date, reason } = req.body;
       if (!date || !reason) {
         return res.status(400).json({ error: 'Date and reason are required' });
+      }
+
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date))) {
+        return res.status(400).json({ error: 'Dates must be YYYY-MM-DD.' });
+      }
+      const oldest = getISTComponents(new Date(Date.now() - 7 * 86400000)).dateString;
+      if (String(date) < oldest) {
+        return res.status(400).json({ error: 'Field work can be asked for up to 7 days back.' });
       }
 
       // One field-work request per day (pending or approved).
@@ -349,6 +372,12 @@ router.post(
           }),
         },
       });
+
+      void tellApprovers(
+        req.user!.employeeId,
+        'Field work request',
+        `asks for field work on ${date}: ${reason}`,
+      );
 
       return res.status(201).json({
         message: 'Field work proposal submitted successfully to HR queue',
@@ -523,6 +552,7 @@ router.get(
       const statsByEmployee: Record<number, MonthlyStats> = {};
       for (const mp of monthProposals) {
         const s = (statsByEmployee[mp.employee_id] ||= emptyStats());
+        if (mp.status === 'CANCELLED') continue;
         if (mp.type === 'LATE_CHECKIN') {
           s.lates++;
           if (mp.status === 'APPROVED') s.approvedLates++;
@@ -772,33 +802,32 @@ router.post(
         ).catch((err) => logger.error({ err }, 'Carrying the plan forward after leave failed'));
       }
 
-      if (updated.type === 'LATE_CHECKIN') {
-        const targetDate = new Date(updated.target_date);
-        const { dateString } = getISTComponents(targetDate);
-        const istTodayStart = new Date(`${dateString}T00:00:00+05:30`);
-        const istTodayEnd = new Date(`${dateString}T23:59:59+05:30`);
-
-        const existingLog = await p.attendanceLog.findFirst({
+      const reMarks =
+        updated.type === 'LATE_CHECKIN' ||
+        (updated.type === 'LEAVE' && updated.leave_type === 'FIRST_HALF');
+      if (reMarks) {
+        const { dateString } = getISTComponents(updated.target_date);
+        const start = getISTMidnightInstant(dateString);
+        const log = await p.attendanceLog.findFirst({
           where: {
             employee_id: updated.employee_id,
-            check_in_at: { gte: istTodayStart, lte: istTodayEnd },
+            check_in_at: { gte: start, lt: new Date(start.getTime() + 86400000) },
           },
+          include: { employee: { select: { employment_type: true } } },
         });
-
-        if (existingLog) {
-          const emp = await p.employee.findUnique({ where: { id: updated.employee_id } });
-          if (emp) {
-            const newStatus = calculateAttendanceStatus(
-              existingLog.check_in_at,
-              true,
-              emp.employment_type || 'FULL_TIME',
-            );
-            if (newStatus !== existingLog.status) {
-              await p.attendanceLog.update({
-                where: { id: existingLog.id },
-                data: { status: newStatus },
-              });
-            }
+        // A mark HR set by hand stays, and so does a rejected phone check-in.
+        if (
+          log &&
+          !['MANUAL', 'QR_SCAN_EDITED', 'PROPOSAL', 'VISIT'].includes(log.source) &&
+          !(log.source === 'APP_SELFIE' && log.status === 'ABSENT')
+        ) {
+          const status = await checkInStatus(
+            updated.employee_id,
+            log.check_in_at,
+            log.employee.employment_type,
+          );
+          if (status !== log.status) {
+            await p.attendanceLog.update({ where: { id: log.id }, data: { status } });
           }
         }
       } else if (updated.type === 'FIELD_WORK') {
@@ -955,6 +984,53 @@ router.post(
     } catch (error) {
       logger.error('Proposal reject error:', error);
       return res.status(500).json({ error: 'Failed to reject proposal' });
+    }
+  },
+);
+
+// POST /api/v1/attendance/proposals/:id/cancel - take back your own request while it is still waiting
+router.post(
+  '/proposals/:id/cancel',
+  authenticateToken,
+  validateRequestBody(EmptyBodySchema),
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const row = Number.isInteger(id)
+        ? await p.attendanceProposal.findUnique({ where: { id } })
+        : null;
+      if (!row || row.employee_id !== req.user!.employeeId) {
+        return res.status(404).json({ error: 'Request not found' });
+      }
+      // The days of one leave, and the two halves of a day-off swap, go together.
+      const together =
+        row.type === 'LEAVE'
+          ? { type: 'LEAVE', created_at: row.created_at }
+          : row.type === 'DUTY_DAY' || row.type === 'SWAP_OFF'
+            ? { type: { in: ['DUTY_DAY', 'SWAP_OFF'] }, created_at: row.created_at }
+            : { id };
+      const cancelled = await p.attendanceProposal.updateMany({
+        where: { ...together, employee_id: row.employee_id, status: 'PENDING' },
+        data: { status: 'CANCELLED' },
+      });
+      if (cancelled.count === 0) {
+        return res
+          .status(409)
+          .json({ error: 'Only a request that is still waiting can be cancelled.' });
+      }
+      await p.auditEvent.create({
+        data: {
+          actor_id: req.user!.employeeId,
+          action: 'CANCEL_ATTENDANCE_REQUEST',
+          entity_type: 'ATTENDANCE_PROPOSAL',
+          entity_id: id,
+          new_value: JSON.stringify({ type: row.type, rows: cancelled.count }),
+        },
+      });
+      return res.status(200).json({ message: 'Request cancelled', cancelled: cancelled.count });
+    } catch (error) {
+      logger.error('Proposal cancel error:', error);
+      return res.status(500).json({ error: 'Failed to cancel the request' });
     }
   },
 );

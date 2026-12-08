@@ -1,3 +1,4 @@
+import { Roles } from '../shared';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { prisma } from '../lib/prisma';
@@ -50,11 +51,18 @@ export class MyPropertyService {
     const digits = tenDigits(phone);
     if (digits.length !== 10) throw new AppError(400, 'Enter your 10-digit mobile number');
 
+    // Numbers are saved as typed ("98765 43210", "+91-98765-43210").
+    const sameNumber = await prisma.$queryRaw<{ id: number }[]>`
+      SELECT id FROM Customer
+      WHERE password_hash IS NOT NULL
+        AND REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '(', ''), ')', '')
+            LIKE ${`%${digits}`}`;
+
     const candidates = await prisma.customer.findMany({
       where: {
+        id: { in: sameNumber.map((r) => Number(r.id)) },
         status: 'ACTIVE',
         password_hash: { not: null },
-        phone: { in: [digits, `91${digits}`, `+91${digits}`, `0${digits}`, `+91 ${digits}`] },
         ...(companyId ? { company_id: companyId } : {}),
       },
       include: { company: { select: { id: true, name: true, code: true, legal_info: true } } },
@@ -209,7 +217,7 @@ export class MyPropertyService {
     assigned_employee: { select: { full_name: true, phone: true } },
     installments: { orderBy: { installment_number: 'asc' as const } },
     payments: {
-      where: { status: { in: ['SUCCESS', 'PENDING'] } },
+      where: { status: { in: ['SUCCESS', 'PENDING', 'REFUND_DUE', 'REFUNDED'] } },
       orderBy: { payment_date: 'desc' as const },
       select: {
         id: true,
@@ -226,11 +234,13 @@ export class MyPropertyService {
 
   private static summarise(b: any) {
     const project = b.project_unit?.project || b.property?.project || null;
-    const paid = b.payments
-      .filter((p: any) => p.status === 'SUCCESS')
-      .reduce((s: number, p: any) => s + p.amount, 0);
-    const total = b.total_cost || b.agreed_price;
     const cancelled = b.status === 'CANCELLED';
+    // Cancelling moves the money to "refund due": the buyer has still paid it.
+    const paid = b.payments
+      .filter((p: any) => p.status === 'SUCCESS' || (cancelled && p.status === 'REFUND_DUE'))
+      .reduce((s: number, p: any) => s + p.amount, 0);
+    // The agreed price is what the CRM's balance is worked out from.
+    const total = b.agreed_price;
     const next = cancelled
       ? null
       : b.installments.find((i: any) =>
@@ -246,7 +256,7 @@ export class MyPropertyService {
         b.property?.title ||
         (b.project_unit
           ? `${project?.name || 'Unit'} · ${b.project_unit.unit_number}`
-          : 'Property'),
+          : b.other_inventory || 'Property'),
       unit: b.project_unit
         ? {
             number: b.project_unit.unit_number,
@@ -453,9 +463,25 @@ export class MyPropertyService {
         });
         // Someone on the team has to see it: the booking's employee, else
         // whoever looks after the customer.
-        const staffId = complaint.assigned_employee_id ?? customer.assigned_to_id ?? null;
-        if (staffId) {
-          notifyEmployee(staffId, {
+        const assigned = complaint.assigned_employee_id ?? customer.assigned_to_id ?? null;
+        const stillHere = assigned
+          ? await prisma.employee.count({ where: { id: assigned, status: 'ACTIVE' } })
+          : 0;
+        // Nobody assigned (or they have left): the admins take it.
+        const staffIds = stillHere
+          ? [assigned!]
+          : (
+              await prisma.employee.findMany({
+                where: {
+                  company_id: customer.company_id,
+                  status: 'ACTIVE',
+                  roles: { some: { role: { name: Roles.ADMIN } } },
+                },
+                select: { id: true },
+              })
+            ).map((e) => e.id);
+        if (staffIds.length) {
+          notifyEmployee(staffIds, {
             type: 'CUSTOMER_REQUEST',
             title: 'New request from a customer',
             message: `${customer.first_name}: ${complaint.title} (${complaint.complaint_code})`,

@@ -97,20 +97,20 @@ export class CustomerPortalService {
    * Convert the lead to a customer (reusing CustomerService) and attempt portal
    * provisioning. Runs inside the caller's transaction so a failure rolls back
    * the BOOKED status write too.
+   *
+   * It never makes or changes a password: staff send a login with "Give portal
+   * access" (issueAccess), which shows it once and stores it nowhere.
    */
   static async provisionStub(
     tx: Prisma.TransactionClient,
-    lead: { id: number; company_id: number; customer_name: string; phone: string },
+    lead: { id: number; company_id: number },
     user: TokenPayload,
   ): Promise<CustomerPortalProvisionResult> {
     // 1. Reuse existing convert-to-customer logic (handles idempotency via
     //    Customer.origin_lead_id unique constraint).
     const customer = await CustomerService.upsertFromLead(user, lead.id, tx);
 
-    // 2-3. Temporary password (24 h), changed on first login
-    const tempPassword = await setTemporaryPassword(tx, customer.id);
-
-    // 4. Provision via the (stub) portal provisioner.
+    // 2. Provision via the (stub) portal provisioner.
     const result = await provisioner.provision({
       actorId: user.employeeId,
       companyId: lead.company_id,
@@ -119,21 +119,13 @@ export class CustomerPortalService {
       customerCode: customer.customer_code,
     });
 
-    // 5. Generate WhatsApp credential-delivery message for the PM to send manually
-    const whatsappLink = generateWhatsAppLink(lead.phone, 'CREDENTIAL_DELIVERY', {
-      customer_name: lead.customer_name,
-      company_name: await companyName(tx, lead.company_id),
-      portal_url: MY_PROPERTY_URL,
-      phone: lead.phone,
-      password: tempPassword,
-    });
-
     await tx.leadActivity.create({
       data: {
         lead_id: lead.id,
         actor_id: user.employeeId,
-        activity_type: 'CREDENTIALS_GENERATED',
-        notes: `Customer portal credentials generated. PM must send this message manually: ${whatsappLink}`,
+        activity_type: 'NOTE_ADDED',
+        notes:
+          'Customer record is ready. To send their My Property login, open the customer and press "Give portal access".',
       },
     });
 

@@ -6,16 +6,19 @@ import { WorkflowEngine } from '../../workflows/workflowEngine';
 import { WorkflowDomain } from '../../workflows/types';
 import { SiteVisitPolicy } from '../../policies/siteVisit.policy';
 import { buildSiteVisitScope } from '../../authz/dataScope';
-import { assertNoOtherVisitThen, generateNextBookingCode, resolveVisitProject } from './shared';
+import { assertNoOtherVisitThen, resolveVisitProject, withBookingCode } from './shared';
 import { notifyEmployee } from '../../utils/notifyEmployee';
 import { logger } from '../../utils/logger';
 import { LeadService } from '../lead.service';
 import { offerToPartner, resolveAssignee } from './assignee';
 const p = prisma;
 
+/** How far back finished and cancelled visits come with the plain list. */
+export const RECENT_VISIT_DAYS = 60;
+
 export async function listVisits(
   user: TokenPayload,
-  filters: { status?: string; leadId?: string; escalated?: boolean },
+  filters: { status?: string; leadId?: string; escalated?: boolean; since?: 'all' },
 ) {
   const whereCondition: any = await buildSiteVisitScope(user);
 
@@ -40,6 +43,22 @@ export async function listVisits(
 
   if (filters.leadId) {
     whereCondition.lead_id = parseInt(filters.leadId, 10);
+  }
+
+  // The plain list is what is still open plus the last 60 days. Sending every visit ever made to
+  // every dashboard grows without end; older ones are asked for with ?since=all.
+  if (!filters.status && !filters.leadId && !filters.escalated && filters.since !== 'all') {
+    const recent = new Date(Date.now() - RECENT_VISIT_DAYS * 24 * 60 * 60 * 1000);
+    whereCondition.AND = [
+      ...[whereCondition.AND || []].flat(),
+      {
+        OR: [
+          { status: { notIn: ['COMPLETED', 'CANCELLED'] } },
+          { scheduled_date: { gte: recent } },
+          { completed_at: { gte: recent } },
+        ],
+      },
+    ];
   }
 
   const visits = await p.siteVisitBooking.findMany({
@@ -196,16 +215,34 @@ async function completersOf(
 }
 
 /** bookVisit: create the booking (REQUESTED) + property links, auto-route to PENDING_ACCEPTANCE. */
-export async function bookVisit(user: TokenPayload, data: any) {
+export async function bookVisit(
+  user: TokenPayload,
+  data: any,
+  // referredToCaller: set only by a server route that has already checked the lead was transferred to this
+  // channel partner. Never taken from a request body.
+  opts: { referredToCaller?: boolean } = {},
+) {
   const lead = await p.lead.findFirst({ where: { id: data.lead_id } });
   if (!lead) {
     throw { status: 404, message: 'Lead not found' };
   }
 
-  if (!can(user, Permissions.SITE_VISITS_CREATE, lead)) {
+  const allowed = opts.referredToCaller
+    ? lead.company_id === user.companyId
+    : can(user, Permissions.SITE_VISITS_CREATE, lead);
+  if (!allowed) {
     throw {
       status: 403,
       message: 'Forbidden: Missing site_visits.create permission or Lead is not in your company',
+    };
+  }
+
+  if (lead.status === 'DROPPED') {
+    throw {
+      status: 409,
+      message: user.roles.includes(Roles.CHANNEL_PARTNER_EXTERNAL)
+        ? 'Our office has closed this customer. Please call the office.'
+        : 'This lead is dropped. Bring the customer back first, then book the visit.',
     };
   }
 
@@ -267,9 +304,8 @@ export async function bookVisit(user: TokenPayload, data: any) {
   const partnerId = chosen?.kind === 'PARTNER' ? chosen.id : null;
   const pmId = direct || partnerId ? null : chosen ? chosen.id : routedPmId;
 
-  const booked = await p.$transaction(
-    async (tx: import('@prisma/client').Prisma.TransactionClient) => {
-      const bookingCode = await generateNextBookingCode();
+  const booked = await withBookingCode((bookingCode) =>
+    p.$transaction(async (tx: import('@prisma/client').Prisma.TransactionClient) => {
       const bookingData: any = {
         booking_code: bookingCode,
         lead: { connect: { id: data.lead_id } },
@@ -427,28 +463,16 @@ export async function bookVisit(user: TokenPayload, data: any) {
           await tx.notification.createMany({
             data: mds.map((md: any) => ({
               employee_id: md.id,
-              type: 'SYSTEM_ALERT',
+              type: 'SITE_VISIT_ESCALATED',
               title: 'Unassigned Site Visit',
               message: `Site visit ${updatedBooking.booking_code} has no active project PM. Please reassign manually.`,
             })),
           });
-          // Web push to the MD(s) (outside transaction)
-          for (const md of mds) {
-            notifyEmployee(
-              md.id,
-              {
-                type: 'SYSTEM_ALERT',
-                title: 'Unassigned Site Visit',
-                message: `Site visit ${updatedBooking.booking_code} has no active project PM — please reassign.`,
-              },
-              { skipDbNotification: true },
-            ).catch((err) => logger.error('[WebPush] Site visit escalation MD:', err));
-          }
         }
       }
 
       return updatedBooking;
-    },
+    }),
   );
 
   // A booked visit puts the lead at "Site visit scheduled". Nothing used to do this

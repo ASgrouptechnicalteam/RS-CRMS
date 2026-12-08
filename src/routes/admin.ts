@@ -61,6 +61,36 @@ router.get(
   },
 );
 
+/**
+ * ?from / ?to (IST dates, both included) and ?q (action, record type, or a staff name or code),
+ * so any entry ever recorded can be found without loading them all.
+ */
+async function auditFilter(req: AuthenticatedRequest) {
+  const and: Record<string, unknown>[] = [];
+  const day = (v: unknown) =>
+    typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? getISTMidnightInstant(v) : null;
+  const from = day(req.query.from);
+  const to = day(req.query.to);
+  if (from) and.push({ created_at: { gte: from } });
+  if (to) and.push({ created_at: { lt: new Date(to.getTime() + 24 * 60 * 60 * 1000) } });
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 60) : '';
+  if (q) {
+    const people = await p.employee.findMany({
+      where: { OR: [{ employee_code: { contains: q } }, { full_name: { contains: q } }] },
+      select: { id: true },
+      take: 50,
+    });
+    and.push({
+      OR: [
+        { action: { contains: q } },
+        { entity_type: { contains: q } },
+        ...(people.length ? [{ actor_id: { in: people.map((x) => x.id) } }] : []),
+      ],
+    });
+  }
+  return and;
+}
+
 // GET /api/v1/admin/audit-logs
 // Returns the raw audit trail for forensic analysis (Data Leakage tracking)
 router.get(
@@ -77,13 +107,17 @@ router.get(
       const limit = Math.min(Math.max(parseInt(req.query.limit as string) || 150, 1), 5000);
       const offset = Math.max(parseInt(req.query.offset as string) || 0, 0);
 
+      const where = { AND: await auditFilter(req) };
+
       const [events, total] = await Promise.all([
         p.auditEvent.findMany({
-          orderBy: { created_at: 'desc' },
+          where,
+          // id breaks ties, so paging never repeats or skips a row.
+          orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
           take: limit,
           skip: offset,
         }),
-        p.auditEvent.count(),
+        p.auditEvent.count({ where }),
       ]);
 
       // Hydrate actor details in-memory since Prisma schema lacks strict relation
@@ -146,12 +180,13 @@ router.get(
       const where = {
         action: 'SECURITY_ALERT',
         ...(actorIdsFilter ? { actor_id: actorIdsFilter } : {}),
+        AND: await auditFilter(req),
       };
 
       const [alerts, total] = await Promise.all([
         p.auditEvent.findMany({
           where,
-          orderBy: { created_at: 'desc' },
+          orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
           take: limit,
           skip: offset,
         }),
@@ -200,6 +235,7 @@ router.post(
 );
 
 import { clearCache } from '../utils/cache';
+import { getISTMidnightInstant } from '../utils/time';
 
 // POST /cache/clear
 // Admin endpoint to manually flush the in-memory cache

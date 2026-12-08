@@ -138,6 +138,27 @@ export class PaymentService {
       throw new AppError(400, 'Cannot record payment for a cancelled booking');
     }
 
+    // Never more than what is still owed, counting money already waiting to be verified.
+    if (!dto.installment_id) {
+      const waiting = num(
+        (
+          await p.payment.aggregate({
+            where: { booking_id: booking.id, status: 'PENDING', installment_id: null },
+            _sum: { amount: true },
+          })
+        )._sum.amount,
+      );
+      const owed = num(booking.balance_amount);
+      if (dto.amount > round2(owed - waiting)) {
+        throw new AppError(
+          400,
+          waiting > 0
+            ? `${inr(owed)} is owed on this booking and ${inr(waiting)} of it is already waiting to be verified. Record only what is left.`
+            : `Only ${inr(owed)} is owed on this booking.`,
+        );
+      }
+    }
+
     const paymentCode = await this.generateNextPaymentCode();
 
     const created = await p.$transaction(
@@ -203,6 +224,8 @@ export class PaymentService {
           where: { booking_id: { in: bookings.map((b: any) => b.id) } },
           select: {
             booking_id: true,
+            status: true,
+            installment_id: true,
             amount: true,
             payment_method: true,
             reference_number: true,
@@ -221,6 +244,20 @@ export class PaymentService {
           reference_number: e.reference_number,
         }),
       ),
+    );
+    // What can still be recorded on each booking.
+    const left = new Map<number, number>(
+      bookings.map((b: any) => [
+        b.id,
+        round2(
+          num(b.balance_amount) -
+            existing
+              .filter(
+                (e: any) => e.booking_id === b.id && e.status === 'PENDING' && !e.installment_id,
+              )
+              .reduce((a: number, e: any) => a + num(e.amount), 0),
+        ),
+      ]),
     );
     const results: {
       row: number;
@@ -258,7 +295,14 @@ export class PaymentService {
         });
       } else if (seen.has(paymentKey(r.entry))) {
         results.push({ row: r.row, status: 'SKIP', message: 'Already recorded.', entry: r.entry });
+      } else if (r.entry.amount > left.get(booking.id)!) {
+        results.push({
+          row: r.row,
+          status: 'ERROR',
+          message: `More than what is left to pay on ${booking.booking_code}.`,
+        });
       } else {
+        left.set(booking.id, round2(left.get(booking.id)! - r.entry.amount));
         seen.add(paymentKey(r.entry));
         results.push({ row: r.row, status: 'NEW', entry: r.entry, booking_id: booking.id });
       }
@@ -306,7 +350,7 @@ export class PaymentService {
   }
 
   /** Notify the company's accountants, except the person who did the action. */
-  private static async notifyFinance(
+  static async notifyFinance(
     companyId: number,
     actorId: number,
     payload: import('../utils/notifyEmployee').NotifyPayload,
@@ -386,6 +430,14 @@ export class PaymentService {
         const ref = extra.reference_number?.trim();
         const note = extra.note?.trim();
         const stamp = new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' });
+        // Two people deciding at once: only the first one counts.
+        const claimed = await tx.payment.updateMany({
+          where: { id, status: payment.status },
+          data: { status },
+        });
+        if (claimed.count === 0) {
+          throw new AppError(409, 'Someone else has just updated this payment. Refresh the page.');
+        }
         const updatedPayment = await tx.payment.update({
           where: { id },
           data: {
@@ -437,9 +489,7 @@ export class PaymentService {
           } else {
             await tx.booking.update({
               where: { id: payment.booking.id },
-              data: {
-                balance_amount: round2(num(payment.booking.balance_amount) + num(payment.amount)),
-              },
+              data: { balance_amount: { increment: payment.amount } },
             });
           }
           await tx.auditEvent.create({
@@ -550,16 +600,18 @@ export class PaymentService {
               });
             }
           } else {
-            // Legacy logic: Reduce the booking balance
-            const newBalance = Math.max(
-              0,
-              round2(num(payment.booking.balance_amount) - num(payment.amount)),
-            );
-
-            await tx.booking.update({
+            // No instalment: take it off the booking balance, never below nothing.
+            const after = await tx.booking.update({
               where: { id: payment.booking.id },
-              data: { balance_amount: newBalance },
+              data: { balance_amount: { decrement: payment.amount } },
+              select: { balance_amount: true },
             });
+            if (num(after.balance_amount) < 0) {
+              throw new AppError(
+                400,
+                `This is more than what is owed on booking ${payment.booking.booking_code}. Mark it failed and record the correct amount.`,
+              );
+            }
           }
         }
 

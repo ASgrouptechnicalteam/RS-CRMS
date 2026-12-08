@@ -64,6 +64,7 @@ router.get('/', requireAuthz(Permissions.COMPLAINTS_READ as any), async (req: an
         priority: req.query.priority as string | undefined,
         category: req.query.category as string | undefined,
         customer_id: req.query.customer_id ? parseInt(req.query.customer_id, 10) : undefined,
+        q: typeof req.query.q === 'string' ? req.query.q.slice(0, 80) : undefined,
       },
       limit,
       offset,

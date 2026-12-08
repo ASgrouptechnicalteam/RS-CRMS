@@ -166,7 +166,13 @@ export class ComplaintService {
   // ------------------------------------------------------------------- list
   static async list(
     user: TokenPayload,
-    options?: { status?: string; priority?: string; category?: string; customer_id?: number },
+    options?: {
+      status?: string;
+      priority?: string;
+      category?: string;
+      customer_id?: number;
+      q?: string;
+    },
     take: number = 2000,
     skip: number = 0,
   ) {
@@ -190,17 +196,47 @@ export class ComplaintService {
     // all, so every complaint ever filed for this company was fetched every
     // page load — ComplaintManagement.tsx renders via the shared DataTable,
     // which is already render-capped, but the fetch itself grew unbounded.
+    const q = options?.q?.trim();
+    if (q) {
+      where.OR = [
+        { complaint_code: { contains: q } },
+        { title: { contains: q } },
+        { customer: { first_name: { contains: q } } },
+        { customer: { last_name: { contains: q } } },
+        { customer: { phone: { contains: q } } },
+      ];
+    }
     const [complaints, total] = await Promise.all([
       prisma.complaint.findMany({
         where,
         take,
         skip,
-        include: { customer: true, booking: true, property: true, assigned_employee: true },
-        orderBy: { created_at: 'desc' },
+        include: {
+          customer: {
+            select: {
+              id: true,
+              customer_code: true,
+              first_name: true,
+              last_name: true,
+              phone: true,
+            },
+          },
+          booking: { select: { id: true, booking_code: true } },
+          property: { select: { id: true, property_code: true, title: true } },
+          assigned_employee: { select: { id: true, employee_code: true, full_name: true } },
+        },
+        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       }),
       prisma.complaint.count({ where }),
     ]);
-    return { complaints, total };
+    // The cards at the top count every complaint, not just the rows on screen.
+    const byStatus = await prisma.complaint.groupBy({
+      by: ['status'],
+      where: { company_id: user.companyId },
+      _count: { _all: true },
+    });
+    const counts = Object.fromEntries(byStatus.map((r) => [r.status, r._count._all]));
+    return { complaints, total, counts };
   }
 
   // ---------------------------------------------------------------- getById

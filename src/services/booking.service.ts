@@ -1,6 +1,6 @@
 import { markReferralBooked } from './lead/cpReferral';
 import { markAssociateReferralBooked } from './lead/associateReferral';
-import { num } from '../utils/money';
+import { inr, num } from '../utils/money';
 import { pmScope, pmMaySee } from '../authz/pmScope';
 import { prisma } from '../lib/prisma';
 import { PrismaClient, Prisma } from '@prisma/client';
@@ -20,6 +20,8 @@ import { WorkflowEngine } from '../workflows/workflowEngine';
 import { WorkflowDomain } from '../workflows/types';
 import { logger } from '../utils/logger';
 import { notifyEmployee } from '../utils/notifyEmployee';
+import { PaymentService } from './payment.service';
+import { cancelVisitsOfDroppedLead } from './siteVisit/leadDropped';
 import {
   assertClaimable,
   claimInventoryLock,
@@ -122,6 +124,8 @@ interface BookingFormInput {
 
 /** Payload for the new booking initiation wizard (form + booking fields combined) */
 interface InitiateBookingInput extends CreateBookingInput, BookingFormInput {
+  /** How the booking amount was paid. */
+  payment_method?: string;
   // New customer creation (inline, optional)
   new_customer?: {
     first_name: string;
@@ -191,7 +195,7 @@ export class BookingService {
         : {
             company_id: user.companyId,
             ...pmScope.booking(user),
-            AND: [managerBookingScope(user)],
+            AND: [managerBookingScope(user), BookingPolicy.listScope(user)],
           },
       orderBy: { id: 'desc' },
       include: BOOKING_DISPLAY_INCLUDE,
@@ -199,6 +203,81 @@ export class BookingService {
       take: 1000,
     });
     return bookings;
+  }
+
+  /**
+   * One page of bookings with search, status and booking dates, plus totals worked out by the
+   * database over every booking the person may see (not just the rows on screen).
+   */
+  static async pageBookings(
+    user: TokenPayload,
+    options: {
+      limit: number;
+      offset: number;
+      q?: string;
+      status?: string;
+      from?: Date;
+      to?: Date;
+    },
+  ) {
+    const scope = {
+      company_id: user.companyId,
+      ...pmScope.booking(user),
+      AND: [managerBookingScope(user), BookingPolicy.listScope(user)],
+    };
+    const filters: Prisma.BookingWhereInput[] = [];
+    if (options.status) filters.push({ status: options.status });
+    if (options.from) filters.push({ booking_date: { gte: options.from } });
+    if (options.to) filters.push({ booking_date: { lt: options.to } });
+    const q = options.q?.trim();
+    if (q) {
+      filters.push({
+        OR: [
+          { booking_code: { contains: q } },
+          { plot_no: { contains: q } },
+          { customer: { first_name: { contains: q } } },
+          { customer: { last_name: { contains: q } } },
+          { customer: { phone: { contains: q } } },
+        ],
+      });
+    }
+    const where = { AND: [scope, ...filters] };
+    const [bookings, total, byStatus, withBalance, earned, outstanding] = await Promise.all([
+      prisma.booking.findMany({
+        where,
+        orderBy: { id: 'desc' },
+        include: BOOKING_DISPLAY_INCLUDE,
+        take: options.limit,
+        skip: options.offset,
+      }),
+      prisma.booking.count({ where }),
+      prisma.booking.groupBy({ by: ['status'], where: scope, _count: { _all: true } }),
+      prisma.booking.count({
+        where: { AND: [scope, { balance_amount: { gt: 0 }, status: { not: 'CANCELLED' } }] },
+      }),
+      prisma.booking.aggregate({
+        where: { AND: [scope, { status: { in: ['CONFIRMED', 'COMPLETED'] } }] },
+        _sum: { agreed_price: true, balance_amount: true },
+      }),
+      prisma.booking.aggregate({
+        where: { AND: [scope, { balance_amount: { gt: 0 }, status: { not: 'CANCELLED' } }] },
+        _sum: { balance_amount: true },
+      }),
+    ]);
+    const counts: Record<string, number> = Object.fromEntries(
+      byStatus.map((r) => [r.status, r._count._all]),
+    );
+    return {
+      bookings,
+      total,
+      stats: {
+        all: Object.values(counts).reduce((a, b) => a + b, 0),
+        counts,
+        with_balance: withBalance,
+        revenue: Number(earned._sum.agreed_price || 0) - Number(earned._sum.balance_amount || 0),
+        outstanding: Number(outstanding._sum.balance_amount || 0),
+      },
+    };
   }
 
   /** Fetch a single booking with company + policy scoping. */
@@ -536,20 +615,12 @@ export class BookingService {
       });
 
       // Reward booking contributors with Performance Metric boost (+10pts per booking)
+      // Who added the lead and who is handling it (owner, 2026-12-07).
       const contributorIds = new Set<number>();
-      if (booking.assigned_employee_id) contributorIds.add(booking.assigned_employee_id);
-
-      if (leadId) {
-        const lead = await tx.lead.findUnique({ where: { id: leadId } });
-        const leadActivities = await tx.leadActivity.findMany({ where: { lead_id: leadId } });
-
-        if (lead?.created_by_id) contributorIds.add(lead.created_by_id);
-        if (lead?.assigned_to_id) contributorIds.add(lead.assigned_to_id);
-
-        for (const act of leadActivities) {
-          contributorIds.add(act.actor_id);
-        }
-      }
+      const lead = leadId ? await tx.lead.findUnique({ where: { id: leadId } }) : null;
+      if (lead?.created_by_id) contributorIds.add(lead.created_by_id);
+      const handler = lead?.assigned_to_id ?? booking.assigned_employee_id;
+      if (handler) contributorIds.add(handler);
 
       for (const empId of contributorIds) {
         await tx.auditEvent.create({
@@ -771,6 +842,10 @@ export class BookingService {
       { maxWait: 10000, timeout: 30000 },
     );
 
+    if (linked && dropEntity && dropCheck?.allowed) {
+      await cancelVisitsOfDroppedLead(linked.id, user.employeeId);
+    }
+
     if (booking.assigned_employee_id && booking.assigned_employee_id !== user.employeeId) {
       await notifyEmployee(booking.assigned_employee_id, {
         type: 'BOOKING_CANCELLED',
@@ -810,13 +885,36 @@ export class BookingService {
         assigned_employee_id: user.employeeId,
       };
     }
-    const scopedDto = { ...dto, company_id: user.companyId };
 
-    return await prisma.$transaction(async (tx) => {
-      // 1. Inline customer creation if requested
+    let existingCustomer: string | null = null;
+    const booking = await prisma.$transaction(async (tx) => {
+      // 1. Inline customer creation if requested. A number we already have means the same customer.
       let customerId = dto.customer_id;
       if (!customerId && dto.new_customer) {
         const nc = dto.new_customer;
+        const digits = nc.phone.replace(/\D/g, '').slice(-10);
+        const known = await tx.customer.findFirst({
+          where: { company_id: user.companyId, phone: { endsWith: digits } },
+          orderBy: { id: 'asc' },
+        });
+        if (known) {
+          customerId = known.id;
+          existingCustomer = [known.first_name, known.last_name].filter(Boolean).join(' ');
+        }
+      }
+      if (!customerId && dto.new_customer) {
+        const nc = dto.new_customer;
+        // Their lead, if we have one: approval then marks it Booked and credits the right people.
+        const lead = await tx.lead.findFirst({
+          where: {
+            company_id: user.companyId,
+            phone: { endsWith: nc.phone.replace(/\D/g, '').slice(-10) },
+            status: { not: 'DROPPED' },
+            converted_customer: { is: null },
+          },
+          orderBy: { id: 'desc' },
+          select: { id: true },
+        });
         const count = await tx.customer.count({ where: { company_id: user.companyId } });
         const customer_code = `CUST-${user.companyId}-${String(count + 1).padStart(5, '0')}`;
         const created = await tx.customer.create({
@@ -828,12 +926,41 @@ export class BookingService {
             phone: nc.phone,
             email: nc.email ?? null,
             source: dto.is_legacy ? 'LEGACY_IMPORT' : 'BOOKING_WIZARD',
+            origin_lead_id: lead?.id ?? null,
           },
         });
         customerId = created.id;
       }
 
       if (!customerId) throw new AppError(400, 'customer_id or new_customer is required');
+      const buyer = await tx.customer.findUnique({
+        where: { id: customerId },
+        select: {
+          company_id: true,
+          origin_lead: {
+            select: {
+              assigned_to: {
+                select: {
+                  id: true,
+                  status: true,
+                  roles: { select: { role: { select: { name: true } } } },
+                },
+              },
+            },
+          },
+        },
+      });
+      if (!buyer || buyer.company_id !== user.companyId) {
+        throw new AppError(404, 'Customer not found');
+      }
+      // The salesperson is whoever handles the customer's lead (staff only).
+      const handler = buyer.origin_lead?.assigned_to;
+      const salesperson =
+        dto.assigned_employee_id ??
+        (handler?.status === 'ACTIVE' &&
+        !handler.roles.some((r) => r.role.name === Roles.CHANNEL_PARTNER_EXTERNAL)
+          ? handler.id
+          : null);
 
       // 2. Inventory lock (same logic as createBooking)
       const { ref, other } = bookingInventory({
@@ -850,8 +977,8 @@ export class BookingService {
         assertClaimable(locked, now);
       }
 
-      // 3. Calculate financials
-      const balance = Math.max(0, Number(dto.agreed_price) - Number(dto.booking_amount));
+      // 3. Calculate financials. Nothing is off the balance until the accountant verifies the money.
+      const balance = Number(dto.agreed_price);
       const count = await tx.booking.count({ where: { company_id: user.companyId } });
       const booking_code = `RRH-BK-${now.getFullYear()}-${String(count + 1).padStart(4, '0')}-${randomBytes(3).toString('hex')}`;
 
@@ -864,9 +991,7 @@ export class BookingService {
           company: { connect: { id: user.companyId } },
           customer: { connect: { id: customerId } },
           ...(ref ? inventoryConnect(ref) : { other_inventory: other }),
-          ...(dto.assigned_employee_id
-            ? { assigned_employee: { connect: { id: dto.assigned_employee_id } } }
-            : {}),
+          ...(salesperson ? { assigned_employee: { connect: { id: salesperson } } } : {}),
           agreed_price: Number(dto.agreed_price),
           booking_amount: Number(dto.booking_amount),
           balance_amount: balance,
@@ -914,6 +1039,22 @@ export class BookingService {
         );
       }
 
+      // The booking amount goes to the accountant as a payment to verify.
+      await tx.payment.create({
+        data: {
+          payment_code: `RRH-PAY-${now.getFullYear()}-B${booking.id}`,
+          company_id: user.companyId,
+          booking_id: booking.id,
+          amount: Number(dto.booking_amount),
+          payment_method: dto.payment_method ?? 'CASH',
+          reference_number: dto.receipt_no ? `Receipt ${dto.receipt_no}` : null,
+          payment_date: new Date(dto.receipt_date || dto.legacy_booking_date || now),
+          notes: 'Booking amount from the booking form',
+          status: 'PENDING',
+          recorded_by_id: user.employeeId,
+        },
+      });
+
       // 6. Audit trail
       await tx.auditEvent.create({
         data: {
@@ -929,6 +1070,36 @@ export class BookingService {
 
       return booking;
     });
+
+    await BookingService.askMDToApprove(user.companyId, booking.booking_code);
+    await PaymentService.notifyFinance(user.companyId, user.employeeId, {
+      type: 'PAYMENT_TO_VERIFY',
+      title: 'Payment to verify',
+      message: `${inr(dto.booking_amount)} booking amount on ${booking.booking_code}. Please verify it.`,
+      link: '/finance',
+    });
+    return { ...booking, existing_customer: existingCustomer };
+  }
+
+  private static async askMDToApprove(companyId: number, bookingCode: string) {
+    const mds = await prisma.employee.findMany({
+      where: {
+        company_id: companyId,
+        status: 'ACTIVE',
+        roles: { some: { role: { name: Roles.MD } } },
+      },
+      select: { id: true },
+    });
+    if (mds.length === 0) return;
+    await notifyEmployee(
+      mds.map((m) => m.id),
+      {
+        type: 'BOOKING_FORM_SUBMITTED',
+        title: '📋 Booking Awaiting Your Approval',
+        message: `Booking ${bookingCode} was submitted and needs your review.`,
+        link: '/bookings',
+      },
+    ).catch((err) => logger.error({ err }, '[booking] MD not told of a new form'));
   }
 
   /**
@@ -997,25 +1168,7 @@ export class BookingService {
       },
     });
 
-    const mds = await prisma.employee.findMany({
-      where: {
-        company_id: user.companyId,
-        status: 'ACTIVE',
-        roles: { some: { role: { name: Roles.MD } } },
-      },
-      select: { id: true },
-    });
-    if (mds.length > 0) {
-      await notifyEmployee(
-        mds.map((m) => m.id),
-        {
-          type: 'BOOKING_FORM_SUBMITTED',
-          title: '📋 Booking Awaiting Your Approval',
-          message: `Booking ${updated.booking_code} was submitted and needs your review.`,
-          link: '/bookings',
-        },
-      );
-    }
+    await BookingService.askMDToApprove(user.companyId, updated.booking_code);
 
     return updated;
   }

@@ -6,7 +6,9 @@ import { getISTComponents } from '../../utils/time';
 import { logger } from '../../utils/logger';
 import { LeadService } from '../lead.service';
 import { createFeedbackRequest, dispatchFeedbackRequestNotification } from '../feedback.service';
-import { generateNextBookingCode, dropReasonFromOutcomes } from './shared';
+import { VisitNextStep, stageAfterVisit } from '../../shared/siteVisit';
+import { stepsAfterVisit, reMatchNote } from './afterVisit';
+import { withBookingCode, dropReasonFromOutcomes } from './shared';
 import { AppError } from '../lead/errors';
 import { findLeadIdByPhone } from '../lead/duplicates';
 
@@ -17,6 +19,7 @@ export const WALK_IN_RATINGS = ['HOT_INTERESTED', 'WARM', 'COLD', 'NOT_INTERESTE
 const MAX_BACKDATE_DAYS = 30;
 
 export interface WalkInInput {
+  next_step?: VisitNextStep;
   /** An existing lead... */
   lead_id?: number;
   /** ...or the customer's details, to create the lead together with the visit. */
@@ -129,80 +132,80 @@ export async function recordWalkIn(user: TokenPayload, input: WalkInInput) {
   // The same customer can visit two projects, but not the same project twice in one day.
   const dayStart = new Date(`${getISTComponents(visitDate).dateString}T00:00:00+05:30`);
   const dayEnd = new Date(dayStart.getTime() + 24 * 3600 * 1000);
-  const visit = await p.$transaction(
-    async (tx: import('@prisma/client').Prisma.TransactionClient) => {
-      // Lock the lead's row first, so two people submitting the same walk-in at the same
-      // moment run one after the other and the second one sees the first.
-      await tx.$queryRaw`SELECT id FROM Lead WHERE id = ${lead.id} FOR UPDATE`;
-      if (project) {
-        const duplicate = await tx.siteVisitBooking.findFirst({
-          where: {
-            lead_id: lead.id,
-            project_id: project.id,
-            scheduled_date: { gte: dayStart, lt: dayEnd },
-            status: { not: 'CANCELLED' },
-          },
-          select: { booking_code: true },
-        });
-        if (duplicate) {
-          throw new AppError(
-            409,
-            `This customer already has a visit to ${project.name} on that day (${duplicate.booking_code}).`,
-          );
+  const visit = await withBookingCode((bookingCode) =>
+    p.$transaction(
+      async (tx: import('@prisma/client').Prisma.TransactionClient) => {
+        // Lock the lead's row first, so two people submitting the same walk-in at the same
+        // moment run one after the other and the second one sees the first.
+        await tx.$queryRaw`SELECT id FROM Lead WHERE id = ${lead.id} FOR UPDATE`;
+        if (project) {
+          const duplicate = await tx.siteVisitBooking.findFirst({
+            where: {
+              lead_id: lead.id,
+              project_id: project.id,
+              scheduled_date: { gte: dayStart, lt: dayEnd },
+              status: { not: 'CANCELLED' },
+            },
+            select: { booking_code: true },
+          });
+          if (duplicate) {
+            throw new AppError(
+              409,
+              `This customer already has a visit to ${project.name} on that day (${duplicate.booking_code}).`,
+            );
+          }
         }
-      }
-      const projectName = project ? project.name : otherProjectNameClean!;
-      const feedbackNotesPrefix = otherProjectNameClean
-        ? `Other project: ${otherProjectNameClean}. `
-        : '';
-      const created = await tx.siteVisitBooking.create({
-        data: {
-          booking_code: await generateNextBookingCode(),
-          lead: { connect: { id: lead.id } },
-          telecaller: { connect: { id: user.employeeId } },
-          ...(project ? { project: { connect: { id: project.id } } } : {}),
-          scheduled_date: visitDate,
-          completed_at: visitDate,
-          status: 'COMPLETED',
-          visit_type: 'WALK_IN',
-          rating: input.rating,
-          feedback_notes:
-            `${feedbackNotesPrefix}Walk-in, reported by the telecaller. ${notes}`.slice(0, 1000),
-          verification_call_notes: otherProjectNameClean
-            ? `Other project: ${otherProjectNameClean}. Walk-in visit.`
-            : null,
-        },
-      });
-      await tx.leadActivity.create({
-        data: {
-          lead: { connect: { id: lead.id } },
-          actor: { connect: { id: user.employeeId } },
-          activity_type: 'SITE_VISIT_COMPLETED',
-          notes:
-            `Walk-in visit to ${projectName} recorded (${created.booking_code}). Interest: ${input.rating}. ${notes}`.slice(
-              0,
-              1000,
-            ),
-        },
-      });
-      // Nobody ran this visit, so there is nobody to rate; the customer is still asked for feedback.
-      const token = await createFeedbackRequest(tx, created.id, null);
-      return { created, token };
-    },
-    { maxWait: 10000, timeout: 30000 },
+        const projectName = project ? project.name : otherProjectNameClean!;
+        const feedbackNotesPrefix = otherProjectNameClean
+          ? `Other project: ${otherProjectNameClean}. `
+          : '';
+        const created = await tx.siteVisitBooking.create({
+          data: {
+            booking_code: bookingCode,
+            lead: { connect: { id: lead.id } },
+            telecaller: { connect: { id: user.employeeId } },
+            ...(project ? { project: { connect: { id: project.id } } } : {}),
+            scheduled_date: visitDate,
+            completed_at: visitDate,
+            status: 'COMPLETED',
+            visit_type: 'WALK_IN',
+            rating: input.rating,
+            next_step: input.next_step || null,
+            feedback_notes:
+              `${feedbackNotesPrefix}Walk-in, reported by the telecaller. ${notes}`.slice(0, 1000),
+            verification_call_notes: otherProjectNameClean
+              ? `Other project: ${otherProjectNameClean}. Walk-in visit.`
+              : null,
+          },
+        });
+        await tx.leadActivity.create({
+          data: {
+            lead: { connect: { id: lead.id } },
+            actor: { connect: { id: user.employeeId } },
+            activity_type: 'SITE_VISIT_COMPLETED',
+            notes:
+              `Walk-in visit to ${projectName} recorded (${created.booking_code}). Interest: ${input.rating}. ${notes}`.slice(
+                0,
+                1000,
+              ),
+          },
+        });
+        // Nobody ran this visit, so there is nobody to rate; the customer is still asked for feedback.
+        const token = await createFeedbackRequest(tx, created.id, null);
+        return { created, token };
+      },
+      { maxWait: 10000, timeout: 30000 },
+    ),
   );
 
   // Move the lead only when it had reached the stage a visit belongs to.
   let leadNote: string | undefined;
   const status: string = lead.status;
-  const branch = input.rating === 'NOT_INTERESTED' ? 'DROPPED' : 'NEGOTIATION';
-  const chain: Record<string, string[]> = {
-    QUALIFIED: ['SITE_VISIT_SCHEDULED', 'SITE_VISIT_COMPLETED', branch],
-    DEMO_COMPLETED: ['SITE_VISIT_SCHEDULED', 'SITE_VISIT_COMPLETED', branch],
-    SITE_VISIT_SCHEDULED: ['SITE_VISIT_COMPLETED', branch],
-    SITE_VISIT_COMPLETED: [branch],
-  };
-  const steps = chain[status];
+  const steps = stepsAfterVisit(
+    status,
+    stageAfterVisit(input.next_step, input.rating === 'NOT_INTERESTED'),
+    !!input.next_step,
+  );
   if (steps) {
     try {
       for (const step of steps) {
@@ -214,7 +217,9 @@ export async function recordWalkIn(user: TokenPayload, input: WalkInInput) {
             ? 'Auto-dropped: the customer walked in and was not interested.'
             : step === 'NEGOTIATION'
               ? 'Auto-advanced to Negotiation: the customer walked in and showed interest.'
-              : undefined,
+              : step === 'RE_MATCHING'
+                ? reMatchNote(input.next_step, notes)
+                : undefined,
           step === 'DROPPED'
             ? dropReasonFromOutcomes([notes, 'not interested after walking in'])
             : undefined,
@@ -225,8 +230,6 @@ export async function recordWalkIn(user: TokenPayload, input: WalkInInput) {
       logger.error(`[walk-in] lead ${lead.id} could not advance after the visit:`, err);
       leadNote = `Visit recorded, but the lead could not be moved on automatically (${err?.message || 'unknown reason'}). Move it from the lead page.`;
     }
-  } else if (['NEGOTIATION', 'BOOKING_INITIATED'].includes(status)) {
-    leadNote = undefined; // already past the visit stage
   } else {
     leadNote =
       'Visit recorded. The lead is still at an early stage, so it was not moved: qualify it to carry on.';

@@ -10,6 +10,7 @@ import {
   PLATFORM_KINDS,
 } from '../routes/workLog';
 import { splitCalls } from './lead/calls';
+import { splitContactCalls } from './contactCalls';
 import { measureMetric } from './targets.service';
 import { doneUpdatesAsWorkLog } from './workUpdates';
 
@@ -32,7 +33,7 @@ export function istDayRange(now = new Date()) {
  */
 export async function verifiedActivityToday(employeeId: number) {
   const { start, end } = istDayRange();
-  const [loggedCalls, leadsWorked, workLogRows, split] = await Promise.all([
+  const [loggedCalls, leadsWorked, workLogRows, split, contacts] = await Promise.all([
     p.leadActivity.count({
       where: {
         actor_id: employeeId,
@@ -55,6 +56,7 @@ export async function verifiedActivityToday(employeeId: number) {
       select: { id: true, new_value: true, created_at: true },
     }),
     splitCalls(employeeId, start, end),
+    splitContactCalls(employeeId, start, end),
   ]);
   // Finished work updates (digital team, 2026-11-16) count like work log entries.
   const done = await doneUpdatesAsWorkLog([employeeId], start, end);
@@ -64,7 +66,14 @@ export async function verifiedActivityToday(employeeId: number) {
   ]);
   // Only recorded calls are judged. Typed work log numbers (calls to associates) stay in
   // work_log, where the report shows them separately.
-  return { calls: loggedCalls, ...split, leads_worked: leadsWorked.length, work_log: workLog };
+  // Calls to their own contacts count the same as lead calls.
+  return {
+    calls: loggedCalls + contacts.total,
+    new_calls: split.new_calls + contacts.fresh,
+    follow_up_calls: split.follow_up_calls + contacts.total - contacts.fresh,
+    leads_worked: leadsWorked.length,
+    work_log: workLog,
+  };
 }
 
 type Verified = Awaited<ReturnType<typeof verifiedActivityToday>>;

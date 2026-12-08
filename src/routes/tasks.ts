@@ -12,7 +12,7 @@ import {
   Permissions,
 } from '../shared';
 import { notifyEmployee } from '../utils/notifyEmployee';
-import { requireAuthz } from '../middleware/authz';
+import { requireAuthz, hasEffectivePermission } from '../middleware/authz';
 import { can } from '../authz/authorization';
 import { getDownstreamEmployeeIds } from '../utils/hierarchy';
 import { deriveTaskSlaStatus } from '../services/task-sla.status';
@@ -203,11 +203,11 @@ router.get(
   },
 );
 
-// POST /api/v1/tasks - Create new task
+// POST /api/v1/tasks - Create new task. Anyone may add a task for themselves (their own
+// follow-ups); giving one to somebody else needs tasks.create (owner, 2026-12-07).
 router.post(
   '/',
   authenticateToken,
-  requireAuthz(Permissions.TASKS_CREATE),
   validateRequestBody(TaskCreateSchema),
   async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
@@ -222,6 +222,16 @@ router.post(
         task_type,
       } = req.body;
       const creatorId = req.user!.employeeId;
+
+      if (
+        assignee_id !== creatorId &&
+        !(await hasEffectivePermission(req.user!, Permissions.TASKS_CREATE))
+      ) {
+        return res.status(403).json({
+          error: 'You can only schedule a task for yourself.',
+          code: 'FORBIDDEN',
+        });
+      }
 
       // Validate Assignee Company Isolation
       const assignee = await p.employee.findFirst({

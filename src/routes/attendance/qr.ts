@@ -16,7 +16,6 @@ import {
   creditCompOffIfEarned,
 } from '../../services/workCalendar';
 import {
-  calculateAttendanceStatus,
   getISTComponents,
   getISTDayOfWeek,
   getISTMidnightInstant,
@@ -28,6 +27,7 @@ import { validateRequestBody } from '../../middleware/validate';
 import { getAccessibleCompanyIds } from '../../authz/dataScope';
 
 import { getLogoutBlockers } from '../../services/dayPlan.service';
+import { checkInStatus, mayCheckOutNow } from '../../services/dayRules';
 import { tellCheckIn, tellCheckOut, tellMissedCheckOut } from '../../services/attendanceNotice';
 
 const router = Router();
@@ -400,23 +400,11 @@ router.post(
 
           if (alreadyCheckedInToday) return { alreadyStamped: true, log: alreadyCheckedInToday };
 
-          // Check for an approved late-checkin proposal covering today (IST)
-          const istTodayStart = new Date(`${dateString}T00:00:00+05:30`);
-          const istTodayEnd = new Date(`${dateString}T23:59:59+05:30`);
-          const approvedProposal = await tx.attendanceProposal.findFirst({
-            where: {
-              employee_id: targetEmployeeId,
-              type: 'LATE_CHECKIN',
-              status: 'APPROVED',
-              target_date: { gte: istTodayStart, lte: istTodayEnd },
-            },
-          });
-          const hasApprovedProposal = !!approvedProposal;
-
-          const calculatedStatus = calculateAttendanceStatus(
+          const calculatedStatus = await checkInStatus(
+            targetEmployeeId,
             now,
-            hasApprovedProposal,
-            scannedEmployee.employment_type || 'FULL_TIME',
+            scannedEmployee.employment_type,
+            tx,
           );
           const newLog = await tx.attendanceLog.create({
             data: {
@@ -521,44 +509,12 @@ router.post(
 
       // Off days never block checking out (the day was recorded at check-in).
 
-      // getISTComponents().timeString is "HH:MM" (no seconds) — comparing
-      // against "18:00:00" made "18:00" (a valid prefix, but shorter) always
-      // sort as less-than, so a checkout landing anywhere in the 18:00
-      // minute was wrongly treated as "before 18:00" and blocked.
-      if (timeString < '18:00') {
-        // Check for approved early logout proposal
-        const earlyProposal = await p.attendanceProposal.findFirst({
-          where: {
-            employee_id: targetEmployeeId,
-            type: 'EARLY_CHECKOUT',
-            status: 'APPROVED',
-            target_date: {
-              gte: new Date(`${dateString}T00:00:00.000+05:30`),
-              lte: new Date(`${dateString}T23:59:59.999+05:30`),
-            },
-          },
+      // A request still waiting for the MD never blocks the scan: the person leaves, and the
+      // request stays in the MD's approvals.
+      if (!(await mayCheckOutNow(targetEmployeeId))) {
+        return res.status(400).json({
+          error: 'Logout is not allowed before 18:00 IST without an emergency request',
         });
-
-        if (!earlyProposal) {
-          const waiting = await p.attendanceProposal.count({
-            where: {
-              employee_id: targetEmployeeId,
-              type: 'EARLY_CHECKOUT',
-              status: 'PENDING',
-              target_date: {
-                gte: new Date(`${dateString}T00:00:00.000+05:30`),
-                lte: new Date(`${dateString}T23:59:59.999+05:30`),
-              },
-            },
-          });
-          // A request still waiting for the MD never blocks the scan: the
-          // person leaves, and the request stays in the MD's approvals.
-          if (!waiting) {
-            return res.status(400).json({
-              error: 'Logout is not allowed before 18:00 IST without an emergency request',
-            });
-          }
-        }
       }
 
       // Kiosk logout gate: employees with report_required=true must submit today's

@@ -144,6 +144,9 @@ export const LATER_OFFICE_HOURS_FROM = new Date('2026-12-01T00:00:00+05:30');
  */
 export const NO_LATE_MARK_FROM = new Date('2026-12-03T00:00:00+05:30');
 
+/** Owner, 2026-12-07: late finishing keeps its penalty and a 2 PM check-in costs 2 points. */
+export const SCORE_RULES_FROM = new Date('2026-12-01T00:00:00+05:30');
+
 /** The morning times of that day, in minutes after IST midnight. */
 export const morningTimes = (day: Date) => {
   const later = day >= LATER_OFFICE_HOURS_FROM ? 30 : 0;
@@ -175,6 +178,7 @@ export const calculateAttendanceStatus = (
   checkInDate: Date = new Date(),
   hasApprovedProposal: boolean = false,
   employmentType: string = 'FULL_TIME',
+  firstHalfLeave: boolean = false,
 ): AttendanceStatusType => {
   // PART_TIME / CONTRACT / INTERN — no penalty marks, duration tracked via check-in/out
   if (
@@ -193,6 +197,11 @@ export const calculateAttendanceStatus = (
 
   if (totalMinutes <= morningTimes(checkInDate).onTimeUntil) {
     return AttendanceStatus.PRESENT;
+  }
+
+  // Approved first-half leave: coming in by 2 PM costs nothing, after that it is a half day.
+  if (firstHalfLeave) {
+    return totalMinutes <= 14 * 60 ? AttendanceStatus.APPROVED_HALF_DAY : AttendanceStatus.HALF_DAY;
   }
 
   if (totalMinutes <= cutoff1130) {

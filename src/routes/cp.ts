@@ -10,6 +10,8 @@ import { clientIp } from '../middleware/rateLimiter';
 import { generateCpToken, verifyCpToken } from '../utils/cpJwt';
 import { DraftService } from '../services/draft.service';
 import { TokenPayload } from '../utils/jwt';
+import { maskPhones } from '../utils/pushDispatch';
+import { PushSubscribeSchema, saveSubscription } from './pushSubscriptions';
 
 /**
  * The external channel partner's own app (item 5, 2026-11-15), mounted at
@@ -281,9 +283,24 @@ router.get('/me', requireCp, (req: CpRequest, res) =>
   }),
 );
 
-/** Phone-like digit runs (7+ digits) in texts written for staff are masked. */
-export const maskPhones = (s: string) =>
-  s.replace(/\+?\d[\d\s-]{5,}\d/g, (m) => (m.replace(/\D/g, '').length >= 7 ? '•••' : m));
+export { maskPhones };
+
+// The bell's messages are for the channel partner, so their phone alerts are too.
+router.post(
+  '/push/subscribe',
+  requireCp,
+  requireOwner,
+  validateRequestBody(PushSubscribeSchema),
+  async (req: CpRequest, res, next) => {
+    try {
+      const { endpoint, keys } = req.body;
+      await saveSubscription(req.cp!.id, endpoint, keys, req.headers['user-agent']);
+      return res.status(200).json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 router.get('/notifications', requireCp, requireOwner, async (req: CpRequest, res) => {
   const rows = await p.notification.findMany({

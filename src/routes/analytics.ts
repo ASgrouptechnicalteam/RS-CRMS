@@ -4,6 +4,7 @@ import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 import { requireAuthz } from '../middleware/authz';
 import { Permissions } from '../shared';
 import AnalyticsService from '../services/analytics.service';
+import { keptFor } from '../utils/cache';
 
 const router = Router();
 
@@ -37,7 +38,9 @@ router.get(
     try {
       const companyId = req.user!.companyId;
       if (!companyId) return res.status(400).json({ error: 'Company context required' });
-      const kpis = await AnalyticsService.getKpis(companyId, req.user!);
+      const kpis = await keptFor(60, `dash:kpis:${req.user!.employeeId}:${companyId}`, () =>
+        AnalyticsService.getKpis(companyId, req.user!),
+      );
       return res.status(200).json(kpis);
     } catch (error: any) {
       logger.error('Fetch analytics KPIs error:', error);
@@ -53,7 +56,10 @@ router.get(
     try {
       const companyId = req.user!.companyId;
       if (!companyId) return res.status(400).json({ error: 'Company context required' });
-      const dashboardData = await AnalyticsService.getSalesManagerDashboard(companyId, req.user!);
+      const key = `dash:sales-manager:${req.user!.employeeId}:${companyId}`;
+      const dashboardData = await keptFor(60, key, () =>
+        AnalyticsService.getSalesManagerDashboard(companyId, req.user!),
+      );
       return res.status(200).json(dashboardData);
     } catch (error: any) {
       logger.error('Fetch sales manager dashboard error:', error);

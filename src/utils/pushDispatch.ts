@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { randomUUID } from 'crypto';
 import webpush from 'web-push';
 import { logger } from './logger';
+import { Roles } from '../shared';
 
 /**
  * Phone / browser push for every Notification row.
@@ -52,6 +53,10 @@ export const vapidConfig = () => {
 };
 export const isPushConfigured = () => vapidConfig() !== null;
 
+/** Phone-like digit runs (7+ digits) are masked in texts written for staff. */
+export const maskPhones = (s: string) =>
+  s.replace(/\+?\d[\d\s-]{5,}\d/g, (m) => (m.replace(/\D/g, '').length >= 7 ? '•••' : m));
+
 const TTL_SECONDS = 24 * 60 * 60;
 
 const shortReason = (err: any): string =>
@@ -77,6 +82,26 @@ export async function sendPushToEmployee(
     const subs = await prisma.pushSubscription.findMany({ where: { employee_id: employeeId } });
     result.devices = subs.length;
     if (!subs.length) return result;
+
+    // A channel partner's phone runs their own app, and gets the text as their bell shows it.
+    const partner = await prisma.employee.findFirst({
+      where: {
+        id: employeeId,
+        roles: { some: { role: { name: Roles.CHANNEL_PARTNER_EXTERNAL } } },
+      },
+      select: { status: true },
+    });
+    if (partner) {
+      if (partner.status !== 'ACTIVE') return result;
+      payload = {
+        ...payload,
+        title: maskPhones(payload.title),
+        body: maskPhones(payload.body),
+        link: '/partner',
+        icon: '/partner-192.png',
+        badge: '/partner-192.png',
+      };
+    }
 
     const body = JSON.stringify({
       icon: '/icon-192.png',
@@ -112,12 +137,45 @@ export async function sendPushToEmployee(
   return result;
 }
 
-/** Where tapping a notification should go, from its type and entity. */
+// Many messages share one general type, so the words say which screen they are about.
+// Order matters: "office visit" before "visit", "visit" before "lead".
+const WORD_LINKS: [RegExp, string][] = [
+  [/office visit|\bdemo/i, '/demos'],
+  [/\bvisit/i, '/site-visits'],
+  [/\bbooking/i, '/bookings'],
+  [/calls assigned|numbers to call/i, '/dashboard'],
+  [/\bbudget|petty cash/i, '/petty-cash'],
+  [/\bleads?\b|RRH-LD/i, '/leads'],
+  [/\btasks?\b/i, '/tasks'],
+  [/\bproperty\b/i, '/properties'],
+  [/\bproject\b/i, '/projects'],
+  [
+    /\bleave\b|check(ed)?[- ]?(in|out)|work[- ]from[- ]home|week[- ]off|attendance|\blate\b/i,
+    '/requests',
+  ],
+  [/\btarget|performance|\bscore|\bpoints\b/i, '/my-performance'],
+];
+const GENERAL_TYPES = [
+  'TARGET_ASSIGNED',
+  'SYSTEM',
+  'SYSTEM_ALERT',
+  'STATUS_UPDATE',
+  'ACTION_REQUIRED',
+];
+const byWords = (text?: string | null) => WORD_LINKS.find(([re]) => re.test(text || ''))?.[1];
+
+/**
+ * Where tapping a notification should go. The table has no link column, so notifyEmployee
+ * keeps a link given to it in entity_type (it starts with "/").
+ */
 export function deriveLink(
   type?: string | null,
   entityType?: string | null,
   entityId?: number | null,
+  title?: string | null,
+  message?: string | null,
 ): string {
+  if (entityType?.startsWith('/')) return entityType;
   const et = String(entityType || '').toUpperCase();
   const t = String(type || '').toUpperCase();
   const id = entityId ? `/${entityId}` : '';
@@ -134,6 +192,11 @@ export function deriveLink(
   if (et === 'PERFORMANCE_TARGET') return '/my-performance';
   if (et === 'CUSTOMER') return '/customers';
   if (et === 'COMPLAINT') return '/complaints';
+  if (et === 'APPROVAL') return entityId ? `/approvals?id=${entityId}` : '/approvals';
+  // Changes to the person's own job or sign-in have no screen of their own.
+  if (/^(ROLE_|SALARY|STATUS_CHANGED|BRANCH_|JOB_TITLE|PASSWORD)/.test(t)) return '/';
+  if (GENERAL_TYPES.includes(t)) return byWords(title) || byWords(message) || '/';
+  if (t.startsWith('DRAFT_')) return '/new-listings';
   if (t.includes('SITE_VISIT')) return '/site-visits';
   if (t.includes('DEMO')) return '/demos';
   if (t.includes('TASK')) return '/tasks';
@@ -150,7 +213,8 @@ export function deriveLink(
     return '/requests';
   if (t.includes('REPORT')) return '/reports';
   if (t.includes('TARGET') || t.includes('PERFORMANCE')) return '/my-performance';
-  return '/';
+  // Older rows saved without a link.
+  return byWords(title) || '/';
 }
 
 /**
@@ -170,7 +234,7 @@ export function pushForNotificationRows(rows: any[], opts: { link?: string; dela
           body: String(r.message ?? ''),
           type: r.type,
           id: r.id ?? randomUUID(),
-          link: opts.link || deriveLink(r.type, r.entity_type, r.entity_id),
+          link: opts.link || deriveLink(r.type, r.entity_type, r.entity_id, r.title, r.message),
         }).catch(() => {});
       }
     };

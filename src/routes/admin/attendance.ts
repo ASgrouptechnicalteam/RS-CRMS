@@ -1,5 +1,5 @@
 import { logger } from '../../utils/logger';
-import { getISTMidnightInstant } from '../../utils/time';
+import { getISTComponents, getISTMidnightInstant } from '../../utils/time';
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma';
 import { authenticateToken, AuthenticatedRequest } from '../../middleware/auth';
@@ -157,6 +157,20 @@ router.post(
 
       const checkInDate = new Date(check_in_at);
       const checkOutDate = check_out_at ? new Date(check_out_at) : null;
+      const dayStart = getISTMidnightInstant(getISTComponents(checkInDate).dateString);
+      const already = await p.attendanceLog.findFirst({
+        where: {
+          employee_id,
+          check_in_at: { gte: dayStart, lt: new Date(dayStart.getTime() + 24 * 60 * 60 * 1000) },
+        },
+        select: { id: true },
+      });
+      if (already) {
+        return res
+          .status(409)
+          .json({ error: 'This person already has a record for that day. Edit that one instead.' });
+      }
+
       const workingDurationMinutes = checkOutDate
         ? Math.max(0, Math.round((checkOutDate.getTime() - checkInDate.getTime()) / 60000))
         : null;

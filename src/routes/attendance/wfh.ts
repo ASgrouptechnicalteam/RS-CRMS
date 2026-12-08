@@ -5,7 +5,6 @@ import { prisma } from '../../lib/prisma';
 import { authenticateToken, AuthenticatedRequest, requireRole } from '../../middleware/auth';
 import { validateRequestBody } from '../../middleware/validate';
 import {
-  calculateAttendanceStatus,
   getISTComponents,
   getISTDayOfWeek,
   getISTMidnightInstant,
@@ -26,6 +25,7 @@ import { dayInfo } from '../../services/workCalendar';
 
 import { getLogoutBlockers } from '../../services/dayPlan.service';
 import { checkOutState } from '../../services/wfhDay';
+import { checkInStatus, mayCheckOutNow } from '../../services/dayRules';
 import { tellCheckIn, tellCheckOut } from '../../services/attendanceNotice';
 
 const router = Router();
@@ -351,23 +351,11 @@ router.post(
         });
       }
 
-      const lateApproved = await p.attendanceProposal.findFirst({
-        where: {
-          employee_id: employeeId,
-          type: 'LATE_CHECKIN',
-          status: 'APPROVED',
-          target_date: { gte: start, lt: new Date(start.getTime() + DAY_MS) },
-        },
-      });
       const log = await p.attendanceLog.create({
         data: {
           employee_id: employeeId,
           check_in_at: now,
-          status: calculateAttendanceStatus(
-            now,
-            !!lateApproved,
-            employee.employment_type || 'FULL_TIME',
-          ),
+          status: await checkInStatus(employeeId, now, employee.employment_type),
           source: remoteDay.type === 'FIELD_WORK' ? 'FIELD' : 'REMOTE',
           notes:
             (remoteDay.type === 'FIELD_WORK' ? 'Field work' : 'Work from home') +
@@ -416,32 +404,11 @@ router.post(
           .json({ error: 'You checked in at the office. Please check out at the kiosk.' });
       }
 
-      if (timeString < '18:00') {
-        const early = await p.attendanceProposal.findFirst({
-          where: {
-            employee_id: employeeId,
-            type: 'EARLY_CHECKOUT',
-            status: 'APPROVED',
-            target_date: dayRange,
-          },
+      // A request still waiting for the MD never blocks the check-out.
+      if (!(await mayCheckOutNow(employeeId))) {
+        return res.status(400).json({
+          error: 'Logout is not allowed before 18:00 IST without an emergency request',
         });
-        if (!early) {
-          const waiting = await p.attendanceProposal.count({
-            where: {
-              employee_id: employeeId,
-              type: 'EARLY_CHECKOUT',
-              status: 'PENDING',
-              target_date: dayRange,
-            },
-          });
-          // A request still waiting for the MD never blocks the scan: the
-          // person leaves, and the request stays in the MD's approvals.
-          if (!waiting) {
-            return res.status(400).json({
-              error: 'Logout is not allowed before 18:00 IST without an emergency request',
-            });
-          }
-        }
       }
       if (employee.report_required) {
         const report = await p.dailyReport.findFirst({

@@ -11,8 +11,11 @@ import {
 } from '../../shared';
 import { WorkflowEngine } from '../../workflows/workflowEngine';
 import { OpportunityService } from '../opportunity.service';
+import { setCallBack } from './callBacks';
 import { CustomerPortalService } from '../customerPortal.service';
 import { findBestAssigneeForLead } from '../../utils/distributionService';
+import { reopenDroppedLead } from './recovery';
+import { cancelVisitsOfDroppedLead } from '../siteVisit/leadDropped';
 import { AppError } from './errors';
 import { bookingsForLead, hasConfirmedBooking } from './bookingLink';
 import { normaliseLeadSource, LEAD_SOURCE_NAMES } from './sources';
@@ -196,6 +199,7 @@ export async function updateLeadStatus(
     demo_scheduled_at?: string;
     demo_handler_id?: number;
     qualification?: any;
+    next_call_at?: string;
   },
   opts?: {
     // Skips the leads.update/LeadPolicy.canMutate check below. Only for a
@@ -500,7 +504,8 @@ export async function updateLeadStatus(
         }
       }
       // Persist qualification fields when demo handler revises them on DEMO_COMPLETED (§1 row 4)
-      if (newStatus === 'DEMO_COMPLETED' && guardFields?.qualification) {
+      // Re-matching saves what the customer wants now in the same fields.
+      if (['DEMO_COMPLETED', 'RE_MATCHING'].includes(newStatus) && guardFields?.qualification) {
         const q = guardFields.qualification;
         if (q.budget_min !== undefined) updateData.budget_min = q.budget_min;
         if (q.budget_max !== undefined) updateData.budget_max = q.budget_max;
@@ -514,7 +519,7 @@ export async function updateLeadStatus(
       }
 
       if (
-        (newStatus === 'QUALIFIED' || newStatus === 'DEMO_COMPLETED') &&
+        ['QUALIFIED', 'DEMO_COMPLETED', 'RE_MATCHING'].includes(newStatus) &&
         guardFields?.qualification?.preferred_locations !== undefined
       ) {
         await syncLeadPreferredLocations(tx, leadId, guardFields.qualification.preferred_locations);
@@ -607,6 +612,18 @@ export async function updateLeadStatus(
         }
       }
 
+      // A customer in Re-matching is not forgotten: a call-back on the chosen day.
+      if (newStatus === 'RE_MATCHING' && updated.assigned_to_id) {
+        await setCallBack(
+          tx,
+          updated,
+          guardFields?.next_call_at
+            ? new Date(guardFields.next_call_at)
+            : new Date(Date.now() + 2 * 24 * 3600 * 1000),
+          notes,
+        );
+      }
+
       // §6: customer-portal provisioning stub on BOOKING_INITIATED
       if (newStatus === 'BOOKING_INITIATED') {
         await CustomerPortalService.provisionStub(tx, lead, user);
@@ -659,6 +676,8 @@ export async function updateLeadStatus(
     { maxWait: 10000, timeout: 30000 },
   );
   // Send web push notification for lead status change (outside transaction)
+  if (isDrop) await cancelVisitsOfDroppedLead(leadId, user.employeeId);
+
   if (!isRecover && finalLead.assigned_to_id) {
     notifyEmployee(
       finalLead.assigned_to_id,
@@ -795,6 +814,11 @@ export async function bulkUploadLeads(
       source: true,
       exit_reason: true,
       lead_code: true,
+      company_id: true,
+      customer_name: true,
+      assigned_to_id: true,
+      cp_owner_id: true,
+      referred_to_cp_id: true,
     },
   });
 
@@ -876,8 +900,12 @@ export async function bulkUploadLeads(
               row: currentRow,
               reason: `Do not call: ${item.phone} is marked "${(LEAD_EXIT_REASON_LABELS as Record<string, string>)[existingLead.exit_reason] || existingLead.exit_reason}" (${existingLead.lead_code ?? 'existing lead'}).`,
             });
-          } else if (existingLead.status === 'DROPPED') {
-            await updateLeadStatus(user, existingLead.id, 'RECOVERED_TO_POOL');
+          } else if (existingLead.status === 'DROPPED' && !existingLead.cp_owner_id) {
+            // "Assign to Me" keeps a returning customer too.
+            await reopenDroppedLead(user, existingLead, {
+              ownerId: assignToSelf ? user.employeeId : null,
+              via: 'a bulk upload',
+            });
             results.successful_imports++;
           } else {
             results.duplicates++;
@@ -889,20 +917,21 @@ export async function bulkUploadLeads(
           continue;
         }
 
+        // Read before the transaction: inside it each of these needs a second database connection.
+        const leadCode = await generateNextLeadCode();
+
+        // DIRECT: skip the distribution engine entirely and keep the lead
+        // with the person who uploaded it (mirrors createLead's DIRECT
+        // path) — POOL (default): existing performance-weighted behavior.
+        const bestAssignee = assignToSelf ? null : await findBestAssigneeForLead(user.companyId);
+        const assignedToId = assignToSelf ? user.employeeId : bestAssignee?.employeeId || null;
+        const assignmentType = assignToSelf
+          ? 'MANUAL_OVERRIDE'
+          : bestAssignee
+            ? 'PERFORMANCE_WEIGHTED'
+            : null;
+
         await p.$transaction(async (tx: import('@prisma/client').Prisma.TransactionClient) => {
-          const leadCode = await generateNextLeadCode(); // Inside transaction to ensure unique code sequentially
-
-          // DIRECT: skip the distribution engine entirely and keep the lead
-          // with the person who uploaded it (mirrors createLead's DIRECT
-          // path) — POOL (default): existing performance-weighted behavior.
-          const bestAssignee = assignToSelf ? null : await findBestAssigneeForLead(user.companyId);
-          const assignedToId = assignToSelf ? user.employeeId : bestAssignee?.employeeId || null;
-          const assignmentType = assignToSelf
-            ? 'MANUAL_OVERRIDE'
-            : bestAssignee
-              ? 'PERFORMANCE_WEIGHTED'
-              : null;
-
           const newLead = await tx.lead.create({
             data: {
               lead_code: leadCode,

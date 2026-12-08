@@ -4,6 +4,7 @@
  *
  * Nothing here may stop or fail a check-in: every function swallows its own errors.
  */
+import { chargedAbsences } from './scoreRules';
 import { prisma } from '../lib/prisma';
 import { AttendanceStatus, AttendanceStatusType } from '../shared';
 import { notifyEmployee } from '../utils/notifyEmployee';
@@ -55,6 +56,7 @@ export function checkInResult(
   status: AttendanceStatusType,
   checkIn: Date,
   employmentType: string,
+  charged = false,
 ): string {
   const points = pointsText(calculateAttendancePoints(status, checkIn, employmentType));
   switch (status) {
@@ -68,9 +70,11 @@ export function checkInResult(
       return `Late arrival approved: ${points}.`;
     case AttendanceStatus.APPROVED_HALF_DAY:
       return `Half day approved: ${points}.`;
-    // My Score counts no points for this mark today, so none are quoted.
+    // Charged on a working day only (services/scoreRules.ts); otherwise no points are quoted.
     default:
-      return 'Marked absent for today.';
+      return charged
+        ? `Marked absent for today: ${pointsText(-PERFORMANCE_WEIGHTS.veryLatePenalty)}.`
+        : 'Marked absent for today.';
   }
 }
 
@@ -82,6 +86,7 @@ export const tellCheckIn = (logId: number, why?: string) =>
       log.status as AttendanceStatusType,
       log.check_in_at,
       log.employee.employment_type || 'FULL_TIME',
+      (await chargedAbsences([log])).has(log.id),
     );
     await send(
       log.employee_id,
@@ -114,6 +119,7 @@ const WORDS: Record<string, [string, string]> = {
   PRESENT_CHECKIN: ['check-in', 'check-ins'],
   LATE_CHECKIN: ['late check-in', 'late check-ins'],
   HALF_DAY_CHECKIN: ['half-day check-in', 'half-day check-ins'],
+  ABSENT_CHECKIN: ['marked absent', 'absent marks'],
   APPROVED_LATE_CHECKIN: ['approved late check-in', 'approved late check-ins'],
   APPROVED_HALF_DAY_CHECKIN: ['approved half day', 'approved half days'],
   DAILY_REPORT_SUBMIT: ['daily report', 'daily reports'],

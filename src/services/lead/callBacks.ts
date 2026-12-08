@@ -64,6 +64,42 @@ export async function moveCallBackTasks(
   return 1;
 }
 
+/** One open call-back for the lead's owner on the given day; an open one is moved, not doubled. */
+export async function setCallBack(
+  tx: Prisma.TransactionClient,
+  lead: { id: number; customer_name: string; assigned_to_id: number | null },
+  when: Date,
+  note?: string,
+): Promise<void> {
+  if (!lead.assigned_to_id) return;
+  const open = await tx.task.findFirst({
+    where: {
+      lead_id: lead.id,
+      assignee_id: lead.assigned_to_id,
+      title: { startsWith: CALL_BACK_TITLE_PREFIX },
+      status: { in: ['PENDING', 'IN_PROGRESS'] },
+    },
+    select: { id: true },
+  });
+  const data = { target_date: when, ...(note?.trim() ? { description: note.trim() } : {}) };
+  if (open) {
+    await tx.task.update({ where: { id: open.id }, data });
+    return;
+  }
+  await tx.task.create({
+    data: {
+      ...data,
+      title: `${CALL_BACK_TITLE_PREFIX}${lead.customer_name}`,
+      task_type: 'CALL',
+      assignee_id: lead.assigned_to_id,
+      created_by: lead.assigned_to_id,
+      status: 'PENDING',
+      priority: 'HIGH',
+      lead_id: lead.id,
+    },
+  });
+}
+
 export async function closeCallBackTasks(
   tx: Prisma.TransactionClient,
   leadId: number,

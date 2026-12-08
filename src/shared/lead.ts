@@ -11,6 +11,8 @@ export const LeadStatus = {
   DEMO_COMPLETED: 'DEMO_COMPLETED',
   SITE_VISIT_SCHEDULED: 'SITE_VISIT_SCHEDULED',
   SITE_VISIT_COMPLETED: 'SITE_VISIT_COMPLETED',
+  /** Visited and still buying, but wants another property, place or price (owner, 2026-12-08). */
+  RE_MATCHING: 'RE_MATCHING',
   NEGOTIATION: 'NEGOTIATION',
   BOOKING_INITIATED: 'BOOKING_INITIATED',
   BOOKED: 'BOOKED',
@@ -350,6 +352,7 @@ export const LeadStatusUpdateSchema = z
       'DEMO_COMPLETED',
       'SITE_VISIT_SCHEDULED',
       'SITE_VISIT_COMPLETED',
+      'RE_MATCHING',
       'NEGOTIATION',
       'BOOKING_INITIATED',
       'BOOKED',
@@ -357,6 +360,8 @@ export const LeadStatusUpdateSchema = z
       'RECOVERED_TO_POOL',
     ]),
     notes: z.string().optional(),
+    // When to ring a customer moved to Re-matching: it becomes a call-back task.
+    next_call_at: blankAsAbsent(z.string().datetime().optional()),
     // §1 guard fields — required for specific transitions (enforced in service)
     // Was a loose z.string() — the drop-reason dropdown (Phase 2) needs this to
     // actually be validated against the real enum, not accept any string.
@@ -389,6 +394,20 @@ export const LeadStatusUpdateSchema = z
         code: z.ZodIssueCode.custom,
         path: ['exit_reason_detail'],
         message: 'Please specify the reason when "Other" is selected',
+      });
+    }
+    if (data.status === 'RE_MATCHING' && !data.notes?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['notes'],
+        message: 'Write what the customer is looking for now',
+      });
+    }
+    if (data.status === 'RE_MATCHING' && !data.next_call_at) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['next_call_at'],
+        message: 'Choose when to call the customer next',
       });
     }
     // Demo handler assignment is now a required manual pick (PM/Agent/Sales

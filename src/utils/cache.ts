@@ -35,3 +35,10 @@ export const fetchWithCache = async <T>(
   cache.set(key, data, ttlSeconds || 300);
   return data;
 };
+
+/**
+ * For dashboards that work out totals over large tables: the same person asking again within
+ * `seconds` gets the same answer. Off in tests, which change data and look again at once.
+ */
+export const keptFor = <T>(seconds: number, key: string, work: () => Promise<T>): Promise<T> =>
+  process.env.NODE_ENV === 'test' ? work() : fetchWithCache(key, work, seconds);

@@ -48,8 +48,26 @@ export class CustomerService {
     return `RRH-CUST-${currentYear}-${sequentialNum}-${randomHex}`;
   }
 
-  static async getCustomers(user: TokenPayload, take: number = 50, skip: number = 0) {
-    const whereCondition = await buildCustomerScope(user);
+  static async getCustomers(user: TokenPayload, take: number = 50, skip: number = 0, q = '') {
+    const scope = await buildCustomerScope(user);
+    // Every word typed must be found somewhere, so "ravi kumar" matches first and last name.
+    const words = q.trim().split(/\s+/).filter(Boolean).slice(0, 4);
+    const whereCondition = words.length
+      ? {
+          AND: [
+            scope,
+            ...words.map((w) => ({
+              OR: [
+                { customer_code: { contains: w } },
+                { first_name: { contains: w } },
+                { last_name: { contains: w } },
+                { phone: { contains: w } },
+                { email: { contains: w } },
+              ],
+            })),
+          ],
+        }
+      : scope;
 
     // `total` (of the full scoped set, not just this page) lets the frontend
     // know whether it got everything, instead of a truncated fetch's own
@@ -63,7 +81,7 @@ export class CustomerService {
         include: {
           assigned_to: { select: { id: true, employee_code: true, full_name: true } },
         },
-        orderBy: { created_at: 'desc' },
+        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       }),
       p.customer.count({ where: whereCondition }),
     ]);

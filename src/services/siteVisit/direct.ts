@@ -6,6 +6,8 @@ import { logger } from '../../utils/logger';
 import { notifyEmployee } from '../../utils/notifyEmployee';
 import { LeadService } from '../lead.service';
 import { createFeedbackRequest, dispatchFeedbackRequestNotification } from '../feedback.service';
+import { VisitNextStep, stageAfterVisit } from '../../shared/siteVisit';
+import { stepsAfterVisit, reMatchNote } from './afterVisit';
 import { dropReasonFromOutcomes } from './shared';
 import { WALK_IN_RATINGS } from './walkIn';
 import { AppError } from '../lead/errors';
@@ -139,7 +141,12 @@ export async function rescheduleDirectVisit(user: TokenPayload, visitId: number,
 export async function recordDirectVisitOutcome(
   user: TokenPayload,
   visitId: number,
-  input: { visited: boolean; rating?: string; feedback_notes?: string },
+  input: {
+    visited: boolean;
+    rating?: string;
+    next_step?: VisitNextStep;
+    feedback_notes?: string;
+  },
 ) {
   const visit = await loadVisit(user, visitId);
   if (visit.visit_type !== 'DIRECT') {
@@ -198,6 +205,7 @@ export async function recordDirectVisitOutcome(
           status: 'COMPLETED',
           completed_at: new Date(),
           rating: input.rating,
+          next_step: input.next_step || null,
           feedback_notes: `Direct visit, reported by ${(visit.booked_by_id ?? visit.telecaller_id) === user.employeeId ? 'the telecaller' : 'staff'}. ${notes}`,
         },
       });
@@ -220,7 +228,14 @@ export async function recordDirectVisitOutcome(
     { maxWait: 10000, timeout: 30000 },
   );
 
-  const note = await advanceLead(user, visit.lead_id, visitId, input.rating, notes);
+  const note = await advanceLead(
+    user,
+    visit.lead_id,
+    visitId,
+    input.rating,
+    notes,
+    input.next_step,
+  );
   await dispatchFeedbackRequestNotification(visitId, done.token);
   return { visit: done.u, note };
 }
@@ -232,6 +247,7 @@ export async function advanceLead(
   visitId: number,
   rating: string,
   notes: string,
+  nextStep?: VisitNextStep,
 ): Promise<string | undefined> {
   const open = await p.siteVisitBooking.count({
     where: { lead_id: leadId, id: { not: visitId }, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
@@ -241,18 +257,13 @@ export async function advanceLead(
   }
   const lead = await p.lead.findUnique({ where: { id: leadId }, select: { status: true } });
   if (!lead) return undefined;
-  const branch = rating === 'NOT_INTERESTED' ? 'DROPPED' : 'NEGOTIATION';
-  const chain: Record<string, string[]> = {
-    QUALIFIED: ['SITE_VISIT_SCHEDULED', 'SITE_VISIT_COMPLETED', branch],
-    DEMO_COMPLETED: ['SITE_VISIT_SCHEDULED', 'SITE_VISIT_COMPLETED', branch],
-    SITE_VISIT_SCHEDULED: ['SITE_VISIT_COMPLETED', branch],
-    SITE_VISIT_COMPLETED: [branch],
-  };
-  const steps = chain[lead.status];
+  const steps = stepsAfterVisit(
+    lead.status,
+    stageAfterVisit(nextStep, rating === 'NOT_INTERESTED'),
+    !!nextStep,
+  );
   if (!steps) {
-    return ['NEGOTIATION', 'BOOKING_INITIATED'].includes(lead.status)
-      ? undefined
-      : 'Visit recorded. The lead is still at an early stage, so it was not moved: qualify it to carry on.';
+    return 'Visit recorded. The lead is still at an early stage, so it was not moved: qualify it to carry on.';
   }
   try {
     for (const step of steps) {
@@ -264,7 +275,9 @@ export async function advanceLead(
           ? 'Auto-dropped: the customer visited the site and was not interested.'
           : step === 'NEGOTIATION'
             ? 'Auto-advanced to Negotiation: the customer visited the site and showed interest.'
-            : undefined,
+            : step === 'RE_MATCHING'
+              ? reMatchNote(nextStep, notes)
+              : undefined,
         step === 'DROPPED'
           ? dropReasonFromOutcomes([notes, 'not interested after the site visit'])
           : undefined,

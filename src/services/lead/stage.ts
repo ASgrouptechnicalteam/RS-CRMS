@@ -3,7 +3,6 @@ import { prisma } from '../../lib/prisma';
 import { TokenPayload } from '../../utils/jwt';
 import { AppError } from './errors';
 import { CALL_OUTCOMES } from './calls';
-import { generateNextBookingCode } from '../siteVisit/shared';
 import { OpportunityService } from '../opportunity.service';
 import { Roles } from '../../shared';
 
@@ -236,6 +235,8 @@ export async function applyInitialStage(
     budget_max?: number | null;
   },
   r: ResolvedStage,
+  /** The visit number, read before the transaction (see withBookingCode). */
+  bookingCode: string,
 ) {
   if (r.stage === 'ASSIGNED') return;
 
@@ -297,7 +298,7 @@ export async function applyInitialStage(
       : 'Recorded when the lead was added.';
     const booking = await tx.siteVisitBooking.create({
       data: {
-        booking_code: await generateNextBookingCode(),
+        booking_code: bookingCode,
         lead_id: lead.id,
         telecaller_id: user.employeeId,
         project_id: r.project?.id ?? null,

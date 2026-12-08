@@ -6,6 +6,7 @@ import { Permissions } from '../shared';
 import { BookingService } from '../services/booking.service';
 import { mdList } from '../services/mdGlance';
 import { prisma } from '../lib/prisma';
+import { getISTMidnightInstant } from '../utils/time';
 
 const router = Router();
 
@@ -62,6 +63,7 @@ const InitiateBookingSchema = z
     agreed_price: z.number().positive(),
     booking_amount: z.number().positive(),
     notes: z.string().optional(),
+    payment_method: z.enum(['CASH', 'CHEQUE', 'BANK_TRANSFER', 'ONLINE']).optional(),
     // Form fields
     serial_no: z.string().optional(),
     plot_no: z.string().optional(),
@@ -126,6 +128,22 @@ router.use(authenticateToken);
 
 router.get('/', requireAuthz(Permissions.BOOKINGS_READ as any), async (req: any, res, next) => {
   try {
+    // ?limit: the Bookings screen, one page at a time with totals. Without it, the plain list.
+    if (req.query.limit && !req.query.md) {
+      const day = (v: unknown) =>
+        typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? getISTMidnightInstant(v) : null;
+      const to = day(req.query.to);
+      return res.json(
+        await BookingService.pageBookings(req.user, {
+          limit: Math.min(Math.max(parseInt(req.query.limit as string) || 50, 1), 100),
+          offset: Math.max(parseInt(req.query.offset as string) || 0, 0),
+          q: typeof req.query.q === 'string' ? req.query.q.slice(0, 80) : undefined,
+          status: typeof req.query.status === 'string' ? req.query.status : undefined,
+          from: day(req.query.from) || undefined,
+          to: to ? new Date(to.getTime() + 24 * 60 * 60 * 1000) : undefined,
+        }),
+      );
+    }
     // ?md=<list>: only the bookings behind that number on the MD dashboard.
     const only = req.query.md ? (await mdList(req.user, req.query)).ids : undefined;
     const bookings = await BookingService.getBookings(req.user, only);

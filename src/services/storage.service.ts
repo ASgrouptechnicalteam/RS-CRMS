@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import sharp from 'sharp';
 import crypto from 'crypto';
-import * as ftp from 'basic-ftp';
+import { connectFtp, ftpSlots, DENY_ALL } from '../utils/ftpConnect';
 import SftpClient = require('ssh2-sftp-client');
 
 // Accepts either name: existing deployments (Render, .env.example) already
@@ -163,18 +163,7 @@ export class LocalPropertyImageStorage implements PropertyImageStorage {
   }
 }
 
-async function getFtpClient() {
-  const client = new ftp.Client();
-  client.ftp.verbose = false;
-  await client.access({
-    host: process.env.FTP_HOST,
-    user: process.env.FTP_USERNAME,
-    password: process.env.FTP_PASSWORD,
-    port: parseInt(process.env.FTP_PORT || '21', 10),
-    secure: false,
-  });
-  return client;
-}
+const getFtpClient = () => connectFtp(ftpSlots.otherFiles);
 
 export class FtpPropertyImageStorage implements PropertyImageStorage {
   async upload(buffer: Buffer, propertyId: number): Promise<string> {
@@ -296,6 +285,14 @@ export class SftpPropertyImageStorage implements PropertyImageStorage {
   }
 }
 
+// Selfies, visit photos and bills. Profile, offer and project pictures stay public.
+const PRIVATE_FOLDERS = new Set([
+  'checkin-proofs',
+  'visit-proofs',
+  'expense-proofs',
+  'asset-invoices',
+]);
+
 export class SftpStorageService implements StorageService {
   constructor(private readonly remoteSubdir: string = 'documents') {}
 
@@ -306,6 +303,10 @@ export class SftpStorageService implements StorageService {
     try {
       const remoteDir = path.posix.join(process.env.SFTP_REMOTE_BASE_PATH || '', this.remoteSubdir);
       await client.mkdir(remoteDir, true);
+      if (PRIVATE_FOLDERS.has(this.remoteSubdir)) {
+        const access = path.posix.join(remoteDir, '.htaccess');
+        if (!(await client.exists(access))) await client.put(Buffer.from(DENY_ALL), access);
+      }
       const remotePath = path.posix.join(remoteDir, filename);
       await client.put(buffer, remotePath);
       const baseUrl = process.env.SFTP_PUBLIC_BASE_URL || '';
@@ -438,6 +439,13 @@ export class FtpStorageService implements StorageService {
       await client.ensureDir(remoteDir);
 
       const { Readable } = await import('stream');
+      // Before the file itself: if the block cannot be written, nothing is saved.
+      if (PRIVATE_FOLDERS.has(this.remoteSubdir)) {
+        const list = await client.list();
+        if (!list.some((f) => f.name === '.htaccess')) {
+          await client.uploadFrom(Readable.from(Buffer.from(DENY_ALL)), '.htaccess');
+        }
+      }
       const stream = Readable.from(buffer);
 
       await client.uploadFrom(stream, filename);

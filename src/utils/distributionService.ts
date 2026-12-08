@@ -1,8 +1,25 @@
 import { logger } from './logger';
 import { prisma } from '../lib/prisma';
 import { Roles } from '../shared';
+import { getISTComponents, getISTMidnightInstant } from './time';
 
 const p = prisma;
+
+/** Of these people, who is on approved full-day leave today. */
+async function onLeaveToday(employeeIds: number[]): Promise<Set<number>> {
+  const start = getISTMidnightInstant(getISTComponents(new Date()).dateString);
+  const rows = await p.attendanceProposal.findMany({
+    where: {
+      employee_id: { in: employeeIds },
+      type: 'LEAVE',
+      status: 'APPROVED',
+      target_date: { gte: start, lt: new Date(start.getTime() + 24 * 60 * 60 * 1000) },
+      leave_type: 'FULL_DAY',
+    },
+    select: { employee_id: true },
+  });
+  return new Set(rows.map((r) => r.employee_id));
+}
 
 export interface DistributionCandidate {
   employeeId: number;
@@ -27,7 +44,7 @@ export const findBestAssigneeForLead = async (
       const preferredPm = await p.employee.findFirst({
         where: { id: preferredPmId, company_id: companyId, status: 'ACTIVE' },
       });
-      if (preferredPm) {
+      if (preferredPm && !(await onLeaveToday([preferredPm.id])).has(preferredPm.id)) {
         const activeCount = await p.lead.count({
           where: {
             assigned_to_id: preferredPm.id,
@@ -72,7 +89,12 @@ export const findBestAssigneeForLead = async (
 
     const candidates: DistributionCandidate[] = [];
 
-    for (const emp of telecallers) {
+    // Nobody on leave gets a new lead (owner, 2026-12-07). If every telecaller is
+    // away, it is still shared among them rather than left with nobody.
+    const away = await onLeaveToday(telecallers.map((t) => t.id));
+    const here = telecallers.filter((t) => !away.has(t.id));
+
+    for (const emp of here.length ? here : telecallers) {
       const activeLeadCount = await p.lead.count({
         where: {
           assigned_to_id: emp.id,

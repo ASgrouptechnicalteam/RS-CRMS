@@ -19,6 +19,7 @@ const p = prisma as any;
 const STAGE_LABEL: Record<string, string> = {
   SITE_VISIT_SCHEDULED: 'Site visit planned',
   SITE_VISIT_COMPLETED: 'Site visit done',
+  RE_MATCHING: 'Looking at other options',
   NEGOTIATION: 'In discussion',
   BOOKING_INITIATED: 'Booking in progress',
 };
@@ -236,15 +237,19 @@ export async function addCustomer(
   };
   let res: any;
   try {
-    res = await createLead(manager, {
-      customer_name: name,
-      phone,
-      source: 'ASSOCIATE',
-      ownership_type: 'DIRECT',
-      associate_id: a.id,
-      ...(input.note?.trim() ? { notes: input.note.trim().slice(0, 1000) } : {}),
-      ...(input.project_id ? { project_id: input.project_id } : {}),
-    });
+    res = await createLead(
+      manager,
+      {
+        customer_name: name,
+        phone,
+        source: 'ASSOCIATE',
+        ownership_type: 'DIRECT',
+        associate_id: a.id,
+        ...(input.note?.trim() ? { notes: input.note.trim().slice(0, 1000) } : {}),
+        ...(input.project_id ? { project_id: input.project_id } : {}),
+      },
+      { leaveDropped: true },
+    );
   } catch (e: any) {
     // A customer we had before and dropped: never show their history to the associate.
     if (e?.statusCode === 409) return alreadyHave;

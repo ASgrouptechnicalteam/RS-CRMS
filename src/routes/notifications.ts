@@ -2,6 +2,7 @@ import { logger } from '../utils/logger';
 import { Router, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
+import { deriveLink } from '../utils/pushDispatch';
 
 const router = Router();
 
@@ -21,20 +22,40 @@ router.get('/', authenticateToken, async (req: AuthenticatedRequest, res: Respon
       whereClause.is_read = false;
     }
 
-    const notifications = await p.notification.findMany({
+    // 50 to start with; "load older" asks for more.
+    const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 50, 1), 500);
+    const found = await p.notification.findMany({
       where: whereClause,
-      orderBy: { created_at: 'desc' },
-      take: 50,
+      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+    });
+    const notifications = found.slice(0, limit).map((n) => {
+      const link = deriveLink(n.type, n.entity_type, n.entity_id, n.title, n.message);
+      return link === '/' ? n : { ...n, link };
     });
 
     const unreadCount = await p.notification.count({
       where: { employee_id: userId, is_read: false, is_dismissed: false },
     });
 
-    return res.status(200).json({ notifications, unreadCount });
+    return res.status(200).json({ notifications, unreadCount, hasMore: found.length > limit });
   } catch (error) {
     logger.error('Failed to fetch notifications:', error);
     return res.status(500).json({ error: 'Failed to fetch notifications' });
+  }
+});
+
+// POST /api/v1/notifications/read-all - every unread one, not only those on screen
+router.post('/read-all', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { count } = await p.notification.updateMany({
+      where: { employee_id: req.user!.employeeId, is_read: false },
+      data: { is_read: true },
+    });
+    return res.status(200).json({ count });
+  } catch (error) {
+    logger.error('Failed to mark notifications read:', error);
+    return res.status(500).json({ error: 'Failed to update notifications' });
   }
 });
 

@@ -769,6 +769,7 @@ model AttendanceLog {
   @@index([employee_id])
   @@index([employee_id, check_in_at])
   @@index([employee_id, check_out_at])
+  @@index([check_in_at])
 }
 
 // Proof behind an app check-in on a duty day: a selfie, a photo of the surroundings,
@@ -948,6 +949,7 @@ model AuditEvent {
   @@index([action, created_at])
   @@index([actor_id, action, created_at])
   @@index([company_id, created_at])
+  @@index([created_at])
 }
 
 /// One number per day for the Technical Manager's growth history (item 9,
@@ -982,6 +984,7 @@ model Notification {
   employee Employee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
 
   @@index([employee_id])
+  @@index([employee_id, created_at])
 }
 
 // A measured target (F-9): "N of <metric> per day / week / month" for a role or
@@ -2341,6 +2344,7 @@ model SiteVisitBooking {
   verification_call_notes         String?         @db.Text
   feedback_notes                  String?         @db.Text
   rating                          String? // HOT_INTERESTED, WARM, COLD, NOT_INTERESTED
+  next_step                       String? @db.VarChar(30) // what happens next, see VISIT_NEXT_STEPS
   proof_photo_url                 String?
   completed_at                    DateTime?
   visit_type                      String          @default("SCHEDULED") // SCHEDULED | WALK_IN (customer came on their own; recorded afterwards by the telecaller)
@@ -2625,6 +2629,8 @@ model Customer {
   @@index([branch_id])
   @@index([assigned_to_id])
   @@index([kyc_status])
+  @@index([phone])
+  @@index([company_id, created_at])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2999,6 +3005,7 @@ model Demo {
   lead                  Lead                     @relation(fields: [lead_id], references: [id], onDelete: Cascade)
   handler               Employee                 @relation("DemoHandler", fields: [handler_id], references: [id])
   interested_properties DemoInterestedProperty[]
+  @@index([scheduled_at])
 }
 
 model DemoInterestedProperty {
@@ -3350,6 +3357,7 @@ model MasterLead {
   @@index([company_id, status, id])
   @@index([company_id, group_id, status, id])
   @@index([batch_id, status, id])
+  @@index([company_id, group_id, name])
 }
 
 /// Survives the Lead row: who was given a number and who gave it back. A return also
@@ -3908,4 +3916,37 @@ model JobLock {
   locked_until DateTime @db.DateTime(3)
   holder       String   @db.VarChar(120)
   updated_at   DateTime @default(now()) @updatedAt @db.DateTime(3)
+}
+
+/// Contacts the MD and project managers keep: contractors, builders, property owners... (2026-12-08).
+model Contact {
+  id            Int       @id @default(autoincrement())
+  company_id    Int
+  group_key     String    @db.VarChar(30)
+  name          String    @db.VarChar(120)
+  phone         String    @db.VarChar(20)
+  firm_name     String?   @db.VarChar(160)
+  property_type String?   @db.VarChar(40) // property owners only, instead of a firm name
+  address       String?   @db.VarChar(300)
+  note          String?   @db.VarChar(1000)
+  created_by_id Int
+  created_at    DateTime  @default(now())
+  updated_at    DateTime  @updatedAt
+  deleted_at    DateTime?
+
+  @@index([company_id, group_key])
+  @@index([created_by_id])
+}
+
+/// One call to a contact; counted with lead calls in reports, Team Today, targets and points.
+model ContactCall {
+  id          Int      @id @default(autoincrement())
+  contact_id  Int
+  employee_id Int
+  outcome     String   @db.VarChar(40)
+  notes       String?  @db.VarChar(500)
+  called_at   DateTime @default(now())
+
+  @@index([employee_id, called_at])
+  @@index([contact_id, called_at])
 }

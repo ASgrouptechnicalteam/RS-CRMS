@@ -100,6 +100,8 @@ export class SiteVisitWorkflow implements DomainWorkflow {
       CONFIRM_CANCEL: 'CANCELLED',
     },
     ON_HOLD: {
+      // The customer could not be reached but turned up anyway (the service allows it from the day itself).
+      START: 'ACTIVE',
       INITIATE_CANCEL: 'CANCELLATION_PENDING_PM_CONFIRMATION',
       RESCHEDULE: 'RESCHEDULE_REQUESTED',
       CANCEL: 'CANCELLED',

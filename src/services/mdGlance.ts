@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { TokenPayload } from '../utils/jwt';
-import { getAccessibleCompanyIds } from '../authz/dataScope';
+import { getAccessibleCompanyIds, notExternalPartner } from '../authz/dataScope';
 import { Roles } from '../shared';
 import {
   daysIn,
@@ -156,6 +156,94 @@ const BOOKED: Section = {
   lists: [['booked_all', 'Booked']],
 };
 
+/** The Qualified card: open now, no box of its own further down. */
+const QUALIFIED: Section = {
+  key: 'qualified',
+  title: 'Qualified',
+  kind: 'lead',
+  by: '',
+  nobody: 'Nobody assigned',
+  lists: [['qualified_all', 'Qualified', true]],
+};
+
+/** Plots and land, homes, or neither (shops, offices, type not set). */
+const familyOf = (type: string | null) =>
+  !type || /COMMERCIAL|MIXED_USE|^MIXED$|OTHER/.test(type)
+    ? ('other' as const)
+    : /PLOT|LAND/.test(type)
+      ? ('plotted' as const)
+      : ('housing' as const);
+
+/**
+ * The cards that are always "as of now" (owner, 2026-12-08): what is live to sell, who is in today
+ * and the channel partners.
+ */
+async function asOfNowCards(companyIds: number[], now: Date) {
+  const co = { company_id: { in: companyIds } };
+  const staff: Prisma.EmployeeWhereInput = { AND: [co, notExternalPartner, { status: 'ACTIVE' }] };
+  const start = istMidnight(istDate(now));
+  const [projects, listings, total, present, firms] = await Promise.all([
+    p.project.findMany({
+      where: { ...co, verification_status: 'VERIFIED', status: { not: 'CANCELLED' } },
+      select: { id: true, name: true, project_type: true },
+      orderBy: { name: 'asc' },
+    }),
+    // A property inside a project is part of that project, not a listing of its own.
+    p.property.findMany({
+      where: { ...co, status: 'LIVE', project_id: null },
+      select: { id: true, title: true, category: true },
+      orderBy: { title: 'asc' },
+    }),
+    p.employee.count({ where: staff }),
+    p.employee.count({
+      where: {
+        AND: [
+          staff,
+          {
+            attendance_logs: {
+              some: {
+                check_in_at: { gte: start, lt: new Date(start.getTime() + DAY_MS) },
+                status: { not: 'ABSENT' },
+              },
+            },
+          },
+        ],
+      },
+    }),
+    p.employee.findMany({
+      where: {
+        ...co,
+        status: 'ACTIVE',
+        roles: { some: { role: { name: Roles.CHANNEL_PARTNER_EXTERNAL } } },
+      },
+      select: { id: true },
+    }),
+  ]);
+  const items = [
+    ...projects.map((x) => ({
+      name: x.name,
+      kind: 'Project',
+      family: familyOf(x.project_type),
+      to: `/projects/${x.id}`,
+    })),
+    ...listings.map((x) => ({
+      name: x.title,
+      kind: 'Single listing',
+      family: familyOf(x.category),
+      to: `/properties?open=${x.id}`,
+    })),
+  ];
+  const members = await p.cpUser.count({
+    where: { cp_id: { in: firms.map((f) => f.id) }, is_active: true },
+  });
+  const of = (family: string) => items.filter((i) => i.family === family).length;
+  return {
+    live: { plotted: of('plotted'), housing: of('housing'), other: of('other'), items },
+    present: { present, total },
+    partners: { firms: firms.length, members },
+  };
+}
+
 const inRange = (r: { start: Date; end: Date }) => ({ gte: r.start, lt: r.end });
 /** A walk-in was never scheduled; a cancelled visit is not counted. */
 const scheduledWhere = (r: { start: Date; end: Date }): Prisma.SiteVisitBookingWhereInput => ({
@@ -264,6 +352,10 @@ async function mdRows(companyIds: number[], x: Picked, now: Date) {
     }),
   ]);
   const ids = companyIds.length ? companyIds : [0];
+  const qualified = await p.lead.findMany({
+    where: { company_id: { in: ids }, status: 'QUALIFIED' },
+    select: { id: true, assigned_to_id: true },
+  });
   const [negotiation, completed, others, dated, booked] = await Promise.all([
     p.lead.findMany({
       where: { company_id: { in: ids }, status: 'NEGOTIATION' },
@@ -339,6 +431,7 @@ async function mdRows(companyIds: number[], x: Picked, now: Date) {
     scheduled_done: dated.filter(isDone).map(going),
     scheduled_missed: dated.filter((v) => !isDone(v) && !coming(v)).map(going),
     booked_all: booked.map((v) => ({ id: v.id, person: bookerOf(v) })),
+    qualified_all: qualified.map((l) => ({ id: l.id, person: l.assigned_to_id })),
   };
   return {
     lists,
@@ -379,7 +472,7 @@ export async function mdGlance(user: TokenPayload, query: MdQuery, now: Date = n
   const x = pickPeriod(query, now);
   const companyIds = await getAccessibleCompanyIds(user);
   const prev = before(x, now);
-  const [data, perDay, prevDeals, prevDone] = await Promise.all([
+  const [data, perDay, prevDeals, prevDone, cards] = await Promise.all([
     mdRows(companyIds, x, now),
     trends(companyIds, x, now),
     prev ? dealsIn(companyIds, prev) : null,
@@ -388,6 +481,7 @@ export async function mdGlance(user: TokenPayload, query: MdQuery, now: Date = n
           where: { lead: { company_id: { in: companyIds } }, ...visitDoneWhere(prev) },
         })
       : null,
+    asOfNowCards(companyIds, now),
   ]);
   const { lists } = data;
   const names = await namesOf(Object.values(lists).flat());
@@ -432,6 +526,7 @@ export async function mdGlance(user: TokenPayload, query: MdQuery, now: Date = n
       compare: !x.isAll,
     },
     sections,
+    cards: { ...cards, qualified: lists.qualified_all.length },
     booked: {
       total: lists.booked_all.length,
       people: byPerson(lists.booked_all, names, BOOKED.nobody, data.doneIds),
@@ -445,7 +540,9 @@ export async function mdList(user: TokenPayload, query: MdQuery, now: Date = new
     const message = 'Only the Managing Director and Admin can open this list.';
     throw { status: 403, statusCode: 403, message };
   }
-  const section = [...SECTIONS, BOOKED].find((s) => s.lists.some(([l]) => l === query.md));
+  const section = [...SECTIONS, BOOKED, QUALIFIED].find((s) =>
+    s.lists.some(([l]) => l === query.md),
+  );
   if (!section) throw { status: 400, statusCode: 400, message: 'Unknown list' };
   const [list, label, asOfNow] = section.lists.find(([l]) => l === query.md)!;
   const x = pickPeriod(query, now);

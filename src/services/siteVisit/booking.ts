@@ -73,6 +73,7 @@ export async function listVisits(
           preferred_location: true,
           company_id: true,
           assigned_to_id: true,
+          status: true,
         },
       },
       telecaller: { select: { id: true, employee_code: true, full_name: true, phone: true } },

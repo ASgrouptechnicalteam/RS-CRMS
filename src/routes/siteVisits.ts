@@ -816,7 +816,7 @@ router.post(
   '/:id/cancel',
   authenticateToken,
   requirePermission([Permissions.SITE_VISITS_COMPLETE, Permissions.SITE_VISITS_ASSIGN_AGENT]),
-  validateRequestBody(SiteVisitCancelConfirmSchema.partial()),
+  validateRequestBody(SiteVisitCancelConfirmSchema),
   async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const visitId = parseInt(req.params.id, 10);

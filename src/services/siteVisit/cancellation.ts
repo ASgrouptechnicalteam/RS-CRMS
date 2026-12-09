@@ -39,6 +39,9 @@ async function tellEveryone(user: TokenPayload, visit: any, reason: string | und
 
 /** cancel: any active state → CANCELLED. Admin and Technical Manager can cancel at any time. */
 export async function cancelVisit(user: TokenPayload, visitId: number, reason?: string) {
+  if (!reason || reason.trim().length < 3) {
+    throw { status: 400, message: 'Say why the visit is cancelled (at least 3 letters).' };
+  }
   const visit = await findVisitForUser(user, visitId);
   const isManagement = SiteVisitPolicy.canCancelAtAnyTime(user);
   if (
@@ -185,8 +188,8 @@ export async function confirmCancellation(user: TokenPayload, visitId: number, r
         'Only the person going, the person who booked it (before it starts) or management can cancel this visit.',
     };
   }
-  if (!reason || reason.trim() === '') {
-    throw { status: 400, message: 'A cancellation reason must be provided.' };
+  if (!reason || reason.trim().length < 3) {
+    throw { status: 400, message: 'Say why the visit is cancelled (at least 3 letters).' };
   }
 
   // Choose action dynamically so both PM cross-check and direct cancel work seamlessly

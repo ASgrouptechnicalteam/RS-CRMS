@@ -148,7 +148,7 @@ export const SiteVisitCompleteSchema = z.object({
 export type SiteVisitCompleteInput = z.infer<typeof SiteVisitCompleteSchema>;
 
 export const SiteVisitCancelConfirmSchema = z.object({
-  reason: z.string().min(1, 'A cancellation reason is required'),
+  reason: z.string().trim().min(3, 'Say why the visit is cancelled (at least 3 letters)'),
 });
 export type SiteVisitCancelConfirmInput = z.infer<typeof SiteVisitCancelConfirmSchema>;
 
